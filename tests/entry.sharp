@@ -1,0 +1,4 @@
+mod fulltext_tests;
+
+/** the tests of the package: fulltext.tree, fulltext.documents, fulltext.searching, fulltext.ranking, fulltext.saving */
+tests "fulltext" { }

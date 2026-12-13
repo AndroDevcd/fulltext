@@ -1,0 +1,378 @@
+mod fulltext_tests_documents;
+
+import ( std.testing, std.io, std.data, fulltext, fulltext_tests_support )
+
+/**
+ * search_index, the documents: the port of MiniSearch's add, remove, removeAll, discard, discardAll, replace,
+ * vacuum, addAll, has and getStoredFields sections of src/MiniSearch.test.js, one test per section with its cases
+ * as rows. What has no counterpart here (extractField, per-field tokenizers, the asynchronous vacuum) is left out,
+ * see the README.
+ */
+
+/** an index of title and text with the documents of the remove tests, its warnings gathered in `warnings` */
+def cammin_index(warnings: list<string>) : search_index {
+    index := fulltext.index { field("title"); field("text"); on_warning { it -> warnings.add(it); }; };
+    index.add_all(suite.three_cammin());
+    return index;
+}
+
+/** the texts of the three documents of the discard tests */
+def stuff_docs() : list<json_value> {
+    docs := new list<json_value>();
+    docs.add(suite.doc(1, "Some interesting stuff"));
+    docs.add(suite.doc(2, "Some more interesting stuff"));
+    docs.add(suite.doc(3, "Some even more interesting stuff"));
+    return docs;
+}
+
+/** the error message of `work`, or "" when it does not throw */
+def error_of(work: ()()) : string {
+    try {
+        work();
+    } catch(e: fulltext_exception) {
+        return e.get_message();
+    }
+    return "";
+}
+
+tests "fulltext.documents" {
+    test "add" {
+        r := new rows();
+        index := fulltext.index { field("text"); };
+        index.add(suite.doc(1, "Nel mezzo del cammin di nostra vita"));
+        r.same("adds the document to the index", index.document_count(), 1);
+
+        index = fulltext.index { field("title"); field("text"); };
+        index.add(suite.doc(1, "Nel mezzo del cammin di nostra vita"));
+        r.same("does not throw error if a field is missing", index.document_count(), 1);
+
+        index = fulltext.index { id_field("foo"); field("title"); field("text"); };
+        r.same("throws error if the document does not have the ID field",
+            error_of({ -> index.add(suite.doc(1, "I do not have an ID")); }), "fulltext: document does not have id field \"foo\"");
+
+        index = fulltext.index { id_field("foo"); field("title"); field("text"); };
+        first := json_value.new_object().put_string("foo", "abc").put_string("text", "Something");
+        second := json_value.new_object().put_string("foo", "abc").put_string("text", "I have a duplicate ID");
+        index.add(first);
+        r.same("throws error on duplicate ID", error_of({ -> index.add(second); }), "fulltext: duplicate id abc");
+
+        index = fulltext.index { field("title"); field("text"); stem { it -> (string) if(it == "foo") { return ""; } return it; }; };
+        r.same("rejects falsy terms", error_of({ -> index.add(suite.doc(123, "foo bar")); }), "");
+        r.same("rejects falsy terms: foo is not indexed", index.search("foo").count(), 0);
+        r.same("rejects falsy terms: bar is", index.search("bar").count(), 1);
+
+        index = fulltext.index { field("id"); field("tags"); field("isBlinky"); };
+        blinky := json_value.new_object().put_number("id", 123).put("tags", json_value.new_array().add_string("foo").add_string("bar")).put_bool("isBlinky", false);
+        index.add(blinky);
+        index.add(json_value.new_object().put_number("id", 321).put_bool("isBlinky", true));
+        r.same("turns the field to string before tokenization: a number", suite.ids(index.search("123").hits()), "123");
+        r.same("turns the field to string before tokenization: an array is joined with commas", suite.ids(index.search("bar").fields("tags").hits()), "123");
+        r.same("turns the field to string before tokenization: false", suite.ids(index.search("false").hits()), "123");
+        r.same("turns the field to string before tokenization: true", suite.ids(index.search("true").hits()), "321");
+
+        index = fulltext.index { field("title"); field("text"); expand { it -> (list<string>) parts := new list<string>(); if(it == "foobar") { parts.add("foo"); parts.add("bar"); } else { parts.add(it); } return parts; }; };
+        index.add(suite.doc(123, "foobar"));
+        r.same("allows processTerm to expand a single term into several terms", index.search("bar").count(), 1);
+
+        index = fulltext.index { field("text"); };
+        index.add("a", fulltext.document({ "text": "a map of texts" }));
+        index.add(7, fulltext.document({ "text": "another one" }));
+        r.same("a document given as a dictionary of texts", suite.ids(index.search("map").hits()), "a");
+        r.same("a document given with a numeric id", suite.ids(index.search("another").hits()), "7");
+        r.same("the id comes back as a number", index.search("another").first()!!.id_number(), 7);
+        r.done();
+    }
+    test "remove" {
+        r := new rows();
+        warnings := new list<string>();
+        docs := suite.three_cammin();
+        index := cammin_index(warnings);
+        r.same("removes the document from the index: three before", index.document_count(), 3);
+        index.remove(docs.at(0));
+        r.same("removes the document from the index: two after", index.document_count(), 2);
+        r.same("removes the document from the index: commedia gone", index.search("commedia").count(), 0);
+        r.same("removes the document from the index: vita left in 3", suite.ids(index.search("vita").hits()), "3");
+        r.same("removes the document from the index: no warning", warnings.size(), 0);
+
+        index = cammin_index(warnings);
+        other := suite.doc(4, "Decameron", "Umana cosa è aver compassione degli afflitti");
+        lengths_before := suite.member_text(index, "fieldLength");
+        averages_before := suite.member_text(index, "averageFieldLength");
+        index.add(other);
+        index.remove(other);
+        r.same("cleans up all data of the deleted document: count", index.document_count(), 3);
+        r.same("cleans up all data of the deleted document: field lengths", suite.member_text(index, "fieldLength"), lengths_before);
+        r.same("cleans up all data of the deleted document: average field lengths", suite.member_text(index, "averageFieldLength"), averages_before);
+
+        index = cammin_index(warnings);
+        index.remove(docs.at(0));
+        r.same("does not remove terms from other documents", index.search("cammin").count(), 1);
+
+        index = cammin_index(warnings);
+        index.remove(docs.at(0));
+        index.add(docs.at(0));
+        index.remove(docs.at(0));
+        r.same("removes re-added document without a warning", warnings.size(), 0);
+
+        index = cammin_index(warnings);
+        ids_before : _int64 = index.to_json().member("documentIds").size();
+        index.remove(docs.at(0));
+        r.yes("cleans up the index: commedia is no term", !index.index_tree().has("commedia"));
+        r.same("cleans up the index: one document id less", index.to_json().member("documentIds").size(), ids_before - 1);
+        vita := index.index_tree().at("vita");
+        r.same("cleans up the index: vita is left in the title field only", suite.joined(number_texts(vita!!.by_field.keys())), "0");
+
+        index = fulltext.index { id_field("foo"); field("title"); field("text"); };
+        r.same("throws error if the document does not have the ID field",
+            error_of({ -> index.remove(suite.doc(1, "I do not have an ID")); }), "fulltext: document does not have id field \"foo\"");
+
+        index = cammin_index(warnings);
+        index.remove(docs.at(0));
+        index.add(docs.at(0));
+        r.same("does not reassign IDs: commedia", suite.ids(index.search("commedia").hits()), "1");
+        r.same("does not reassign IDs: nova", suite.ids(index.search("nova").hits()), "3");
+
+        index = fulltext.index { field("title"); field("text"); stem { it -> (string) if(it == "foo") { return ""; } return it; }; };
+        falsy := suite.doc(123, "foo bar", "");
+        index.add(falsy);
+        r.same("rejects falsy terms", error_of({ -> index.remove(falsy); }), "");
+
+        index = fulltext.index { field("title"); field("text"); expand { it -> (list<string>) parts := new list<string>(); if(it == "foobar") { parts.add("foo"); parts.add("bar"); } else { parts.add(it); } return parts; }; };
+        expanded := suite.doc(123, "foobar", "");
+        index.add(expanded);
+        r.same("allows processTerm to expand a single term into several terms", error_of({ -> index.remove(expanded); }), "");
+        r.same("allows processTerm to expand: bar is gone", index.search("bar").count(), 0);
+
+        index = cammin_index(warnings);
+        r.same("when the document was not in the index: throws an error",
+            error_of({ -> index.remove(suite.doc(99, "", "")); }), "fulltext: cannot remove document with id 99: it is not in the index");
+
+        index = cammin_index(warnings);
+        warnings.clear();
+        changed := suite.doc(1, "Divina Commedia cammin", "something has changed");
+        r.same("when the document has changed: no error", error_of({ -> index.remove(changed); }), "");
+        r.same("when the document has changed: four warnings", warnings.size(), 4);
+        terms : string[] = new string[] { "cammin", "something", "has", "changed" };
+        fields : string[] = new string[] { "title", "text", "text", "text" };
+        for(i : _int64 = 0; i < 4 && i < warnings.size(); i++) {
+            r.same("when the document has changed: warning " + (i + 1), warnings.at(i),
+                "fulltext: document with id 1 has changed before removal: term \"" + terms[i] + "\" was not present in field \"" + fields[i] + "\". Removing a document after it has changed can corrupt the index!");
+        }
+        r.done();
+    }
+    test "removeAll" {
+        r := new rows();
+        docs := suite.three_cammin();
+        index := fulltext.index { field("title"); field("text"); };
+        empty := suite.saved_text(index);
+        index.add_all(docs);
+        r.same("removes all documents if called with no argument: three before", index.document_count(), 3);
+        index.remove_all();
+        r.same("removes all documents if called with no argument: as new", suite.saved_text(index), empty);
+
+        index = fulltext.index { field("title"); field("text"); };
+        index.add_all(docs);
+        index.remove(docs.at(0));
+        index.remove(docs.at(2));
+        r.same("removes the given documents: one left", index.document_count(), 1);
+        r.same("removes the given documents: commedia gone", index.search("commedia").count(), 0);
+        r.same("removes the given documents: vita gone", index.search("vita").count(), 0);
+        r.same("removes the given documents: lago left", index.search("lago").count(), 1);
+        r.done();
+    }
+    test "discard" {
+        r := new rows();
+        index := fulltext.index { field("text"); };
+        index.add(stuff_docs().at(0));
+        index.add(stuff_docs().at(1));
+        r.same("prevents a document from appearing in search results: both before", suite.ids(index.search("stuff").hits()), "1,2");
+        r.yes("prevents a document from appearing in search results: has both", index.has(1) && index.has(2));
+        index.discard(1);
+        r.same("prevents a document from appearing in search results: 2 left", suite.ids(index.search("stuff").hits()), "2");
+        r.yes("prevents a document from appearing in search results: has 2 only", !index.has(1) && index.has(2));
+
+        index = fulltext.index { field("text"); };
+        r.same("raises error if a document with the given ID does not exist",
+            error_of({ -> index.discard(99); }), "fulltext: cannot discard document with id 99: it is not in the index");
+
+        index = fulltext.index { field("text"); };
+        index.add(stuff_docs().at(0));
+        index.add(stuff_docs().at(1));
+        clone := fulltext.load(index.to_json()) { field("text"); };
+        index.discard(1);
+        clone.remove(stuff_docs().at(0));
+        r.same("adjusts internal data to account for the document being discarded: document ids", suite.member_text(index, "documentIds"), suite.member_text(clone, "documentIds"));
+        r.same("adjusts internal data: field lengths", suite.member_text(index, "fieldLength"), suite.member_text(clone, "fieldLength"));
+        r.same("adjusts internal data: stored fields", suite.member_text(index, "storedFields"), suite.member_text(clone, "storedFields"));
+        r.same("adjusts internal data: average field lengths", suite.member_text(index, "averageFieldLength"), suite.member_text(clone, "averageFieldLength"));
+        r.same("adjusts internal data: document count", index.document_count(), clone.document_count());
+        r.same("adjusts internal data: dirt count", index.dirt_count(), 1);
+
+        index = fulltext.index { field("text"); stored("text"); };
+        index.add(stuff_docs().at(0));
+        index.add(stuff_docs().at(1));
+        index.discard(1);
+        index.add(suite.doc(1, "Some new stuff"));
+        r.same("allows adding a new version afterwards: stuff", suite.ids(index.search("stuff").hits()), "1,2");
+        r.same("allows adding a new version afterwards: new", suite.ids(index.search("new").hits()), "1");
+        index.discard(1);
+        r.same("allows adding a new version afterwards: discarded again", suite.ids(index.search("stuff").hits()), "2");
+        index.add(suite.doc(1, "Some newer stuff"));
+        r.same("allows adding a new version afterwards: newer version", suite.ids(index.search("stuff").hits()), "1,2");
+        r.same("allows adding a new version afterwards: new is gone", suite.ids(index.search("new").hits()), "");
+        r.same("allows adding a new version afterwards: newer is found", suite.ids(index.search("newer").hits()), "1");
+
+        index = fulltext.index { field("text"); stored("text"); };
+        index.add(suite.doc(1, "Some stuff"));
+        clone = fulltext.load(index.to_json()) { field("text"); stored("text"); };
+        index.discard(1);
+        clone.remove(suite.doc(1, "Some stuff"));
+        r.yes("leaves the index in the same state as removal when all terms are searched at least once: differs first", suite.saved_text(index) != suite.saved_text(clone));
+        results := suite.scored(index.search("some stuff").any_term().hits());
+        r.same("leaves the index in the same state as removal: same index after the search", suite.member_text(index, "index"), suite.member_text(clone, "index"));
+        r.same("leaves the index in the same state as removal: the results are the same after the first search", suite.scored(index.search("stuff").hits()), results);
+
+        index = fulltext.index { field("text"); auto_vacuum(2, 0); };
+        index.add_all(stuff_docs());
+        index.discard(1);
+        r.same("triggers auto vacuum when the threshold is met: not yet", index.dirt_count(), 1);
+        index.discard(2);
+        r.same("triggers auto vacuum when the threshold is met: vacuumed", index.dirt_count(), 0);
+        r.same("triggers auto vacuum when the threshold is met: the discarded documents are out of the postings", index.index_tree().at("more")!!.by_field[0].size(), 1);
+
+        index = fulltext.index { field("text"); auto_vacuum(false); };
+        for(i : _int64 = 1; i <= 25; i++) { index.add(suite.doc(i, "Document number " + i)); }
+        for(i : _int64 = 1; i <= 21; i++) { index.discard(i); }
+        r.same("does not trigger auto vacuum if disabled", index.dirt_count(), 21);
+
+        index = fulltext.index { field("text"); };
+        for(i : _int64 = 1; i <= 25; i++) { index.add(suite.doc(i, "Document number " + i)); }
+        for(i : _int64 = 1; i <= 19; i++) { index.discard(i); }
+        r.same("triggers auto vacuum by default: 19 discards are below the threshold", index.dirt_count(), 19);
+        index.discard(20);
+        r.same("triggers auto vacuum by default: the twentieth vacuums", index.dirt_count(), 0);
+        r.done();
+    }
+    test "discardAll" {
+        r := new rows();
+        index := fulltext.index { field("text"); };
+        index.add_all(stuff_docs());
+        r.same("prevents the documents from appearing in search results: all before", suite.ids(index.search("stuff").hits()), "1,2,3");
+        ids := new list<string>();
+        ids.add("1"); ids.add("3");
+        index.discard_all(ids);
+        r.same("prevents the documents from appearing in search results: 2 left", suite.ids(index.search("stuff").hits()), "2");
+        r.yes("prevents the documents from appearing in search results: has", !index.has(1) && index.has(2) && !index.has(3));
+
+        index = fulltext.index { field("text"); auto_vacuum(3, 0); };
+        for(i : _int64 = 1; i <= 10; i++) { index.add(suite.doc(i, "Document " + i)); }
+        first := new list<string>();
+        first.add("1"); first.add("2");
+        index.discard_all(first);
+        r.same("only triggers at most a single auto vacuum at the end: none after two", index.dirt_count(), 2);
+        rest := new list<string>();
+        for(i : _int64 = 3; i <= 10; i++) { rest.add(io_strings.int_to_string(i)); }
+        index.discard_all(rest);
+        r.same("only triggers at most a single auto vacuum at the end: vacuumed", index.dirt_count(), 0);
+
+        index = fulltext.index { field("text"); auto_vacuum(1, 0); };
+        index.add(suite.doc(1, "Some stuff"));
+        missing := new list<string>();
+        missing.add("3");
+        r.yes("does not change auto vacuum settings in case of errors: throws", error_of({ -> index.discard_all(missing); }) != "");
+        r.same("does not change auto vacuum settings in case of errors: nothing vacuumed", index.dirt_count(), 0);
+        one := new list<string>();
+        one.add("1");
+        index.discard_all(one);
+        r.same("does not change auto vacuum settings in case of errors: vacuums afterwards", index.dirt_count(), 0);
+        r.yes("does not change auto vacuum settings in case of errors: the term is gone", !index.index_tree().has("stuff"));
+        r.done();
+    }
+    test "replace" {
+        r := new rows();
+        index := fulltext.index { field("text"); };
+        index.add(suite.doc(1, "Some quite interesting stuff"));
+        index.add(suite.doc(2, "Some more interesting stuff"));
+        r.same("replaces an existing document: stuff before", suite.ids(index.search("stuff").hits()), "1,2");
+        r.same("replaces an existing document: quite before", suite.ids(index.search("quite").hits()), "1");
+        r.same("replaces an existing document: even before", suite.ids(index.search("even").hits()), "");
+        index.replace(suite.doc(1, "Some even more interesting stuff"));
+        r.same("replaces an existing document: stuff after", suite.ids(index.search("stuff").hits()), "2,1");
+        r.same("replaces an existing document: quite after", suite.ids(index.search("quite").hits()), "");
+        r.same("replaces an existing document: even after", suite.ids(index.search("even").hits()), "1");
+
+        index = fulltext.index { field("text"); };
+        r.same("raises error if a document with the given ID does not exist",
+            error_of({ -> index.replace(suite.doc(1, "Some stuff")); }), "fulltext: cannot discard document with id 1: it is not in the index");
+        r.done();
+    }
+    test "vacuum" {
+        r := new rows();
+        index := fulltext.index { field("text"); stored("text"); };
+        index.add(suite.doc(1, "Some stuff"));
+        index.add(suite.doc(2, "Some additional stuff"));
+        clone := fulltext.load(index.to_json()) { field("text"); stored("text"); };
+        index.discard(1);
+        index.discard(2);
+        clone.remove(suite.doc(1, "Some stuff"));
+        clone.remove(suite.doc(2, "Some additional stuff"));
+        r.yes("cleans up discarded documents from the index: differs before", suite.saved_text(index) != suite.saved_text(clone));
+        index.vacuum();
+        r.same("cleans up discarded documents from the index: the same after", suite.saved_text(index), suite.saved_text(clone));
+
+        index = fulltext.index { field("text"); };
+        empty := fulltext.load(index.to_json()) { field("text"); };
+        index.add(suite.doc(1, "Some stuff"));
+        index.add(suite.doc(2, "Some additional stuff"));
+        index.discard(1);
+        index.discard(2);
+        index.add(suite.doc(3, "Even more stuff"));
+        index.vacuum();
+        index.discard(3);
+        index.vacuum();
+        r.same("a second vacuum after more discards leaves an empty index", suite.member_text(index, "index"), suite.member_text(empty, "index"));
+        r.done();
+    }
+    test "addAll, has and getStoredFields" {
+        r := new rows();
+        index := fulltext.index { field("text"); };
+        docs := new list<json_value>();
+        docs.add(suite.doc(1, "Nel mezzo del cammin di nostra vita"));
+        docs.add(suite.doc(2, "Mi ritrovai per una selva oscura"));
+        index.add_all(docs);
+        r.same("addAll adds all the documents to the index", index.document_count(), 2);
+
+        index = fulltext.index { field("title"); field("text"); };
+        index.add(suite.doc(1, "Divina Commedia", "Nel mezzo del cammin di nostra vita"));
+        index.add(suite.doc(2, "I Promessi Sposi", "Quel ramo del lago di Como"));
+        r.yes("has: true if a document with the given ID was added", index.has(1) && index.has(2) && !index.has(3));
+        index.remove(suite.doc(1, "Divina Commedia", "Nel mezzo del cammin di nostra vita"));
+        index.discard(2);
+        r.yes("has: false after remove and discard", !index.has(1) && !index.has(2));
+
+        index = fulltext.index { field("title"); field("text"); id_field("uid"); };
+        index.add(json_value.new_object().put_number("uid", 1).put_string("title", "Divina Commedia").put_string("text", "Nel mezzo del cammin di nostra vita"));
+        index.add(json_value.new_object().put_number("uid", 2).put_string("title", "I Promessi Sposi").put_string("text", "Quel ramo del lago di Como"));
+        r.yes("has works well with custom ID fields", index.has(1) && index.has(2) && !index.has(3));
+        index.remove(json_value.new_object().put_number("uid", 1).put_string("title", "Divina Commedia").put_string("text", "Nel mezzo del cammin di nostra vita"));
+        index.discard(2);
+        r.yes("has works well with custom ID fields: after remove and discard", !index.has(1) && !index.has(2));
+
+        index = fulltext.index { field("title"); field("text"); stored("title", "text"); };
+        index.add(suite.doc(1, "Divina Commedia", "Nel mezzo del cammin di nostra vita"));
+        index.add(suite.doc(2, "I Promessi Sposi", "Quel ramo del lago di Como"));
+        r.same("getStoredFields: document 1", json_writer.to_compact(index.stored_fields_of(1)!!), `{"title":"Divina Commedia","text":"Nel mezzo del cammin di nostra vita"}`);
+        r.same("getStoredFields: document 2", json_writer.to_compact(index.stored_fields_of(2)!!), `{"title":"I Promessi Sposi","text":"Quel ramo del lago di Como"}`);
+        r.yes("getStoredFields: null for a document that is not there", index.stored_fields_of(3) == null);
+        index.discard(1);
+        r.yes("getStoredFields: null after discard", index.stored_fields_of(1) == null);
+        r.done();
+    }
+}
+
+/** the numbers as texts */
+def number_texts(numbers: list<_int64>) : list<string> {
+    result := new list<string>();
+    foreach(n in numbers) { result.add(io_strings.int_to_string(n)); }
+    return result;
+}

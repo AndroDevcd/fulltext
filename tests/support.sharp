@@ -1,0 +1,167 @@
+mod fulltext_tests_support;
+
+import ( std.testing, std.io, std.data, fulltext )
+
+/**
+ * What the test groups share: the three documents most of MiniSearch's tests use, an index of them, texts of hits
+ * for comparing, and `rows`, which gathers the failing cases of one section and reports them by name at the end.
+ */
+
+/** the failing cases of one section of the suite: `r.same("case", got, wanted)` ... `r.done()` */
+class rows {
+    private failed : list<string> = new list<string>();
+
+    rows() {
+    }
+
+    /** the case `name` fails unless `actual` is `wanted` */
+    def same(name: string, actual: string, wanted: string) {
+        if(actual != wanted) {
+            failed.add(name + ": expected `" + wanted + "`, got `" + actual + "`");
+        }
+    }
+
+    /** the case `name` fails unless the numbers are the same */
+    def same(name: string, actual: decimal, wanted: decimal) {
+        if(actual != wanted) {
+            failed.add(name + ": expected " + wanted + ", got " + actual);
+        }
+    }
+
+    /** the case `name` fails unless `ok` */
+    def yes(name: string, ok: bool) {
+        if(!ok) {
+            failed.add(name);
+        }
+    }
+
+    /** the case `name` fails unless the numbers agree to three decimals */
+    def near(name: string, actual: decimal, wanted: decimal) {
+        diff : decimal = actual - wanted;
+        if(diff < 0) { diff = 0 - diff; }
+        if(diff > 0.0005) {
+            failed.add(name + ": expected " + wanted + " (to three decimals), got " + actual);
+        }
+    }
+
+    /** one expect for the section: the failing cases by name */
+    def done() {
+        if(failed.size() > 0) {
+            expect(io_strings.join(failed, "\n")).should_be("(every case passes)");
+        }
+        expect(failed.size()).should_be(0);
+    }
+}
+
+/** the helpers */
+class suite {
+    /** the ids of the hits, in order, joined with "," */
+    static def ids(hits: list<hit>) : string {
+        result := new list<string>();
+        foreach(h in hits) { result.add(h.id()); }
+        return io_strings.join(result, ",");
+    }
+
+    /** the texts joined with "," */
+    static def joined(items: list<string>) : string {
+        return io_strings.join(items, ",");
+    }
+
+    /** the texts sorted and joined with "," */
+    static def sorted(items: list<string>) : string {
+        copy := new list<string>();
+        copy.add_all(items);
+        io_strings.sort(copy);
+        return io_strings.join(copy, ",");
+    }
+
+    /** a document with a numeric id, a title and a text */
+    static def doc(id: _int64, title: string, text: string) : json_value {
+        made := json_value.new_object();
+        made.put_number("id", id);
+        made.put_string("title", title);
+        made.put_string("text", text);
+        return made;
+    }
+
+    /** a document with a numeric id and a text */
+    static def doc(id: _int64, text: string) : json_value {
+        made := json_value.new_object();
+        made.put_number("id", id);
+        made.put_string("text", text);
+        return made;
+    }
+
+    /** the three documents of MiniSearch's search tests (2 and 3 with a category, 2 with a language) */
+    static def three() : list<json_value> {
+        docs := new list<json_value>();
+        docs.add(doc(1, "Divina Commedia", "Nel mezzo del cammin di nostra vita"));
+        second := doc(2, "I Promessi Sposi", "Quel ramo del lago di Como");
+        second.put_string("lang", "it");
+        second.put_string("category", "fiction");
+        docs.add(second);
+        third := doc(3, "Vita Nova", "In quella parte del libro della mia memoria");
+        third.put_string("category", "poetry");
+        docs.add(third);
+        return docs;
+    }
+
+    /** the three documents of the remove tests: the texts end with "... cammin" */
+    static def three_cammin() : list<json_value> {
+        docs := new list<json_value>();
+        docs.add(doc(1, "Divina Commedia", "Nel mezzo del cammin di nostra vita ... cammin"));
+        docs.add(doc(2, "I Promessi Sposi", "Quel ramo del lago di Como"));
+        docs.add(doc(3, "Vita Nova", "In quella parte del libro della mia memoria ... cammin"));
+        return docs;
+    }
+
+    /** an index of title and text, storing lang and category, with the three documents */
+    static def three_index() : search_index {
+        index := fulltext.index { field("title"); field("text"); stored("lang", "category"); };
+        index.add_all(three());
+        return index;
+    }
+
+    /** the saved index as compact JSON with the entries of "index" sorted by term, so that two indexes compare */
+    static def saved_text(index: search_index) : string {
+        return normalized(index.to_json());
+    }
+
+    static def normalized(saved: json_value) : string {
+        copy := saved.deep_copy();
+        entries := copy.member("index");
+        pairs := new list<json_value>();
+        for(i : _int64 = 0; i < entries.size(); i++) {
+            pair := entries.at(i);
+            pair.put_at(1, sorted_members(pair.at(1)));
+            pairs.add(pair);
+        }
+        pairs.sort({ a: json_value, b: json_value -> (decimal) return io_strings.compare(a.at(0).as_string(), b.at(0).as_string()); });
+        sorted := json_value.new_array();
+        foreach(pair in pairs) { sorted.add(pair); }
+        copy.put("index", sorted);
+        return json_writer.to_compact(copy);
+    }
+
+    /** an object with its members (and its members' members) in the order of their names: JavaScript's equality of objects ignores the order */
+    static def sorted_members(value: json_value) : json_value {
+        if(!value.is_object()) { return value; }
+        names := value.keys();
+        io_strings.sort(names);
+        made := json_value.new_object();
+        foreach(name in names) { made.put(name, sorted_members(value.member(name))); }
+        return made;
+    }
+
+    /** the compact JSON of one member of the saved index */
+    static def member_text(index: search_index, name: string) : string {
+        return json_writer.to_compact(index.to_json().member(name));
+    }
+
+    /** the hits as "id:score" pairs to three decimals, joined with " " */
+    static def scored(hits: list<hit>) : string {
+        result := new list<string>();
+        foreach(h in hits) { result.add(h.id() + ":" + io_strings.fixed_to_string(h.score(), 3)); }
+        return io_strings.join(result, " ");
+    }
+}

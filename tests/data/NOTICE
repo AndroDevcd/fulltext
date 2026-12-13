@@ -1,0 +1,5 @@
+The files in this folder come from the test suite of MiniSearch (https://github.com/lucaong/minisearch),
+version 7.2.0: movies.json is the "movie ranking set" and minisearch_v1.json the serialized index of the
+loadJSON tests, both from src/MiniSearch.test.js.
+
+Copyright 2022 Luca Ongaro. MIT License - the full text is in the NOTICE file at the root of this package.

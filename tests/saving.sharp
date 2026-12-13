@@ -1,0 +1,72 @@
+mod fulltext_tests_saving;
+
+import ( std.testing, std.io, std.data, fulltext, fulltext_tests_support )
+
+/**
+ * search_index, saving and loading: the port of MiniSearch's loadJSON section - the round trip through to_json(),
+ * the refusal of another form, and an index MiniSearch 1.x serialized (tests/data/minisearch_v1.json) read as the
+ * same index.
+ */
+
+/** the index MiniSearch's suite serialized with serializationVersion 1 */
+@embed("data/minisearch_v1.json")
+class v1_data { }
+
+/** the documents of the section: the three with a category */
+def documents() : list<json_value> {
+    docs := suite.three();
+    docs.at(0).put_string("category", "poetry");
+    return docs;
+}
+
+tests "fulltext.saving" {
+    test "loadJSON" {
+        r := new rows();
+        ms := fulltext.index { field("title"); field("text"); stored("category"); };
+        ms.add_all(documents());
+        saved := ms.to_json();
+        text := json_writer.to_compact(saved);
+        back := fulltext.load(json_parser.parse(text)) { field("title"); field("text"); stored("category"); };
+        r.same("loads a JSON-serialized search index: the same hits", suite.scored(back.search("vita").any_term().hits()), suite.scored(ms.search("vita").any_term().hits()));
+        r.same("loads a JSON-serialized search index: the same stored fields", back.search("nova").first()!!.stored("category"), "poetry");
+        r.same("loads a JSON-serialized search index: saved again, the same", suite.saved_text(back), suite.saved_text(ms));
+        r.same("loads from the text as well", suite.saved_text(fulltext.load(text) { field("title"); field("text"); stored("category"); }), suite.saved_text(ms));
+        r.same("the saved form is MiniSearch's: version 2", saved.number_or("serializationVersion", 0), 2);
+        r.same("the saved form is MiniSearch's: the members", suite.joined(saved.keys()), "documentCount,nextId,documentIds,fieldIds,fieldLength,averageFieldLength,storedFields,dirtCount,index,serializationVersion");
+        r.same("the saved form is MiniSearch's: field ids", json_writer.to_compact(saved.member("fieldIds")), `{"title":0,"text":1}`);
+        r.same("the saved form is MiniSearch's: field lengths", json_writer.to_compact(saved.member("fieldLength")), `{"0":[2,7],"1":[3,6],"2":[2,8]}`);
+        r.same("the saved form is MiniSearch's: average field lengths", json_writer.to_compact(saved.member("averageFieldLength")), "[2.3333333333333335,7]");
+
+        r.same("raises an error if given an incompatible serialized version",
+            error_text({ -> fulltext.load(json_parser.parse("{}")) { field("title"); field("text"); }; }), "fulltext: cannot deserialize an index created with an incompatible version");
+
+        v1 := fulltext.load(json_parser.parse(v1_data.text())) { field("title"); field("text"); stored("category"); };
+        fresh := fulltext.index { field("title"); field("text"); stored("category"); };
+        fresh.add_all(documents());
+        r.same("is compatible with serializationVersion 1", suite.saved_text(v1), suite.saved_text(fresh));
+        r.same("is compatible with serializationVersion 1: the same hits", suite.scored(v1.search("del vita").any_term().hits()), suite.scored(fresh.search("del vita").any_term().hits()));
+
+        emptied := fulltext.index { field("title"); field("text"); };
+        loaded_empty := fulltext.load(emptied.to_json()) { field("title"); field("text"); };
+        r.same("an empty index survives the round trip", suite.saved_text(loaded_empty), suite.saved_text(emptied));
+        r.same("an empty index has no hits", loaded_empty.search("vita").count(), 0);
+
+        discarded := fulltext.index { field("title"); field("text"); };
+        discarded.add_all(documents());
+        discarded.discard(2);
+        reloaded := fulltext.load(discarded.to_json()) { field("title"); field("text"); };
+        r.same("the dirt count travels", reloaded.dirt_count(), 1);
+        r.same("a discarded document stays discarded", suite.ids(reloaded.search("del").any_term().hits()), suite.ids(discarded.search("del").any_term().hits()));
+        r.done();
+    }
+}
+
+/** the message of the exception `work` throws, or "" */
+def error_text(work: ()()) : string {
+    try {
+        work();
+    } catch(e: exception) {
+        return e.get_message();
+    }
+    return "";
+}

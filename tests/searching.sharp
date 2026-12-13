@@ -1,0 +1,325 @@
+mod fulltext_tests_searching;
+
+import ( std.testing, std.io, std.data, fulltext, fulltext_tests_support )
+
+/**
+ * search_index, searching: the port of MiniSearch's search, query tree, match data, default tokenization and
+ * autoSuggest sections of src/MiniSearch.test.js, one test per section with its cases as rows. MiniSearch combines
+ * terms with OR unless told otherwise; this port with AND, so the searches here say `any_term()` where the suite
+ * relied on the default. Result order is checked exactly, scores where the suite checks them.
+ */
+
+/** the match information of a hit as "term:field+field term:field" */
+def matches_of(h: hit) : string {
+    parts := new list<string>();
+    foreach(term in h.terms()) { parts.add(term + ":" + io_strings.join(h.fields_of(term), "+")); }
+    return io_strings.join(parts, " ");
+}
+
+/** every hit's match information, one hit per "|" */
+def all_matches(hits: list<hit>) : string {
+    parts := new list<string>();
+    foreach(h in hits) { parts.add(matches_of(h)); }
+    return io_strings.join(parts, "|");
+}
+
+/** every hit's terms, one hit per "|" */
+def all_terms(hits: list<hit>) : string {
+    parts := new list<string>();
+    foreach(h in hits) { parts.add(suite.joined(h.terms())); }
+    return io_strings.join(parts, "|");
+}
+
+/** every hit's query terms, one hit per "|" */
+def all_query_terms(hits: list<hit>) : string {
+    parts := new list<string>();
+    foreach(h in hits) { parts.add(suite.joined(h.query_terms())); }
+    return io_strings.join(parts, "|");
+}
+
+/** the texts of the suggestions, joined */
+def suggested(found: list<suggestion>) : string {
+    parts := new list<string>();
+    foreach(s in found) { parts.add(s.text()); }
+    return io_strings.join(parts, ",");
+}
+
+/** the index of the autoSuggest section: title and text indexed, the category stored */
+def suggest_index() : search_index {
+    index := fulltext.index { field("title"); field("text"); stored("category"); };
+    docs := suite.three();
+    docs.at(0).put_string("category", "poetry");
+    index.add_all(docs);
+    return index;
+}
+
+tests "fulltext.searching" {
+    test "search" {
+        r := new rows();
+        ms := suite.three_index();
+
+        results := ms.search("vita").any_term().hits();
+        r.yes("returns scored results: some", results.size() > 0);
+        r.same("returns scored results: 1 and 3", suite.sorted(ms.search("vita").ids()), "1,3");
+        r.yes("returns scored results: sorted by score", results.at(0).score() >= results.at(1).score());
+
+        results = ms.search("del").any_term().hits();
+        langs := new list<string>();
+        categories := new list<string>();
+        foreach(h in results) { langs.add(h.stored("lang")); categories.add(h.stored("category")); }
+        r.same("returns stored fields in the results: lang", suite.sorted(langs), ",,it");
+        r.same("returns stored fields in the results: category", suite.sorted(categories), ",fiction,poetry");
+
+        r.same("returns empty array if there is no match", ms.search("paguro").any_term().count(), 0);
+        r.same("returns empty array for empty search", ms.search("").any_term().count(), 0);
+        r.same("returns empty results for terms that are not in the index", ms.search("sottomarino aeroplano").any_term().count(), 0);
+
+        results = ms.search("vita").any_term().boost("title", 2).hits();
+        r.same("boosts fields", suite.ids(results), "3,1");
+        r.yes("boosts fields: a higher score", results.at(0).score() > results.at(1).score());
+
+        r.same("searches only selected fields", suite.ids(ms.search("vita").any_term().fields("title").hits()), "3");
+        r.same("searches only selected fields even if other fields are boosted", suite.ids(ms.search("vita").any_term().fields("title").boost("text", 2).hits()), "3");
+
+        r.same("combines results with OR", suite.ids(ms.search("cammin como sottomarino").any_term().hits()), "2,1");
+        r.same("combines results with AND: vita cammin", suite.ids(ms.search("vita cammin").all_terms().hits()), "1");
+        r.same("combines results with AND: vita sottomarino", ms.search("vita sottomarino").all_terms().count(), 0);
+        r.same("combines results with AND: sottomarino vita", ms.search("sottomarino vita").all_terms().count(), 0);
+        r.same("AND is the default here", suite.ids(ms.search("vita cammin").hits()), "1");
+        r.same("combines results with AND_NOT: vita cammin", suite.ids(ms.search("vita cammin").and_not().hits()), "3");
+        r.same("combines results with AND_NOT: vita sottomarino", ms.search("vita sottomarino").and_not().count(), 2);
+        r.same("combines results with AND_NOT: sottomarino vita", ms.search("sottomarino vita").and_not().count(), 0);
+        r.same("returns empty results for empty search: OR", ms.search("").any_term().count(), 0);
+        r.same("returns empty results for empty search: AND", ms.search("").all_terms().count(), 0);
+        r.same("returns empty results for empty search: AND_NOT", ms.search("").and_not().count(), 0);
+
+        r.same("executes fuzzy search", suite.ids(ms.search("camin memory").any_term().fuzzy(2).hits()), "1,3");
+        r.same("executes fuzzy search with maximum fuzziness", suite.ids(ms.search("comedia").any_term().fuzzy(0.6).max_fuzzy(3).hits()), "1");
+        r.same("executes prefix search", suite.ids(ms.search("que").any_term().prefix().hits()), "2,3");
+        r.same("combines prefix search and fuzzy search", suite.ids(ms.search("cammino quel").any_term().fuzzy(0.25).prefix().hits()), "2,1,3");
+
+        exact := ms.search("cammino quel").any_term().hits();
+        r.same("assigns weights to prefix and fuzzy matches: exact", suite.ids(exact), "2");
+        prefix_last := ms.search("cammino quel").any_term().fuzzy().prefix().weights(0.45, 0.1).hits();
+        r.same("assigns weights to prefix and fuzzy matches: prefix last", suite.ids(prefix_last), "2,1,3");
+        r.same("assigns weights to prefix and fuzzy matches: prefix last, the exact score", prefix_last.at(0).score(), exact.at(0).score());
+        fuzzy_last := ms.search("cammino quel").any_term().fuzzy().prefix().weights(0.1, 0.375).hits();
+        r.same("assigns weights to prefix and fuzzy matches: fuzzy last", suite.ids(fuzzy_last), "2,3,1");
+        r.same("assigns weights to prefix and fuzzy matches: fuzzy last, the exact score", fuzzy_last.at(0).score(), exact.at(0).score());
+
+        gente := fulltext.index { field("text"); };
+        gente.add(suite.doc(1, "Poi che la gente poverella crebbe"));
+        gente.add(suite.doc(2, "Deus, venerunt gentes"));
+        exact = gente.search("gente").hits();
+        combined := gente.search("gente").fuzzy(0.2).prefix().hits();
+        r.same("a match that is both a prefix and fuzzy match: order", suite.ids(combined), "1,2");
+        r.same("a match that is both a prefix and fuzzy match: the exact score", combined.at(0).score(), exact.at(0).score());
+        r.same("a match that is both a prefix and fuzzy match: gentes in text", suite.joined(combined.at(1).fields_of("gentes")), "text");
+
+        without := ms.search("divina commedia nova").any_term().hits();
+        seen := new list<string>();
+        boosted := ms.search("divina commedia nova").any_term().boost_document({ id, term, stored -> (decimal) seen.add(id + "/" + term + "/" + json_writer.to_compact(stored!!)); return 1.234; }).hits();
+        r.yes("boosts documents by calling boostDocument with id, term and stored fields: 1 divina", seen.contains("1/divina/{}"));
+        r.yes("boosts documents by calling boostDocument with id, term and stored fields: 1 commedia", seen.contains("1/commedia/{}"));
+        r.yes("boosts documents by calling boostDocument with id, term and stored fields: 3 nova", seen.contains(`3/nova/{"category":"poetry"}`));
+        r.near("boosts documents by calling boostDocument: the score", boosted.at(0).score(), without.at(0).score() * 1.234);
+
+        r.yes("skips document if boostDocument returns a falsy value: 3 is there without", ms.search("vita").any_term().ids().contains("3"));
+        r.yes("skips document if boostDocument returns a falsy value", !ms.search("vita").any_term().boost_document({ id, term, stored -> (decimal) if(id == "3") { return 0; } return 1; }).ids().contains("3"));
+
+        filtered := ms.search("del").any_term().filter({ it -> (bool) return it.stored("category") == "poetry"; }).hits();
+        r.same("allows custom filtering of results on the basis of stored fields", filtered.size(), 1);
+        r.same("allows custom filtering: poetry only", filtered.at(0).stored("category"), "poetry");
+
+        preset := fulltext.index { field("title"); field("text"); stored("category"); };
+        preset.defaults().filter({ it -> (bool) return it.stored("category") == "poetry"; });
+        preset.add_all(suite.three());
+        r.same("allows to define a default filter upon instantiation", preset.search("del").any_term().count(), 1);
+
+        bm := fulltext.index { field("text"); };
+        bm.defaults().bm25(1.2, 0.7, 0.5);
+        bm.add(suite.doc(1, "something very very very cool"));
+        bm.add(suite.doc(2, "something cool"));
+        r.yes("allows customizing BM25+ parameters: k", bm.search("very").hits().at(0).score() > bm.search("very").bm25(1, 0.7, 0.5).hits().at(0).score());
+        r.yes("allows customizing BM25+ parameters: b", bm.search("something").hits().at(1).score() > bm.search("something").bm25(1.2, 1, 0.5).hits().at(1).score());
+        r.yes("allows customizing BM25+ parameters: d", bm.search("something").hits().at(1).score() > bm.search("something").bm25(1.2, 0.7, 0.1).hits().at(1).score());
+        other := fulltext.index { field("text"); };
+        other.defaults().bm25(1, 0.7, 0.5);
+        other.add(suite.doc(1, "something very very very cool"));
+        other.add(suite.doc(2, "something cool"));
+        r.same("allows customizing BM25+ parameters: the defaults of the index", suite.scored(other.search("very").hits()), suite.scored(bm.search("very").bm25(1, 0.7, 0.5).hits()));
+
+        cool := fulltext.index { field("text"); stored("cool"); };
+        cool.add(json_value.new_object().put_number("id", 1).put_string("text", "something cool").put_bool("cool", true));
+        cool.add(json_value.new_object().put_number("id", 2).put_string("text", "something else").put_bool("cool", false));
+        cool.add(json_value.new_object().put_number("id", 3).put_null("text").put_bool("cool", true));
+        r.same("wildcard: the text * is just a normal term", cool.search("*").count(), 0);
+        r.same("wildcard: the empty text is just a normal query", cool.search("").count(), 0);
+        r.same("wildcard: everything() matches all documents", suite.ids(cool.search(fulltext.everything()).hits()), "1,2,3");
+        r.same("wildcard: filters and document boosting are still applied",
+            suite.ids(cool.search(fulltext.everything()).filter({ it -> (bool) return it.stored_fields()!!.bool_or("cool", false); })
+                .boost_document({ id, term, stored -> (decimal) return io_strings.parse_number(id); }).hits()), "3,1");
+        r.done();
+    }
+    test "search: when passing a query tree" {
+        r := new rows();
+        ms := suite.three_index();
+        tree := fulltext.any_of(
+            fulltext.all_of(fulltext.text("vita"), fulltext.text("cammin")),
+            fulltext.text("como sottomarino"),
+            fulltext.all_of(fulltext.text("nova"), fulltext.text("pappagallo")));
+        results := ms.search(tree).hits();
+        r.same("searches according to the given combination", suite.ids(results), "1,2");
+
+        r.same("allows combining wildcard queries", suite.ids(ms.search(fulltext.except(fulltext.everything(), fulltext.text("vita"))).hits()), "2");
+
+        cascade := fulltext.any_of(
+            fulltext.text("vit").prefix().fields("title"),
+            fulltext.all_of(fulltext.text("bago"), fulltext.text("coomo"))).fuzzy().weights(0.2, 0.75);
+        r.same("uses the given options for each subquery, cascading them properly", suite.ids(ms.search(cascade).hits()), "3,2");
+
+        two := fulltext.group(fulltext.text("vita").fields("text"), fulltext.text("promessi").fields("title"));
+        reference := ms.search(two).any_term().hits();
+        r.same("uses the search options in the second argument as default: the reference", suite.ids(reference), "1,2");
+        boosted := ms.search(two).any_term().boost("title", 2).hits();
+        r.same("uses the search options in the second argument as default: boost keeps the count", boosted.size(), reference.size());
+        r.yes("uses the search options in the second argument as default: boost raises 2", boosted.at(1).score() > reference.at(1).score());
+        r.same("uses the search options in the second argument as default: AND", ms.search(two).all_terms().count(), 0);
+        r.same("uses the search options in the second argument as default: the group's own OR wins",
+            ms.search(fulltext.any_of(fulltext.text("vita").fields("text"), fulltext.text("promessi").fields("title"))).all_terms().count(), reference.size());
+        r.done();
+    }
+    test "search: match data" {
+        r := new rows();
+        ms := fulltext.index { field("title"); field("text"); };
+        ms.add(suite.doc(1, "Divina Commedia", "Nel mezzo del cammin di nostra vita"));
+        ms.add(suite.doc(2, "I Promessi Sposi", "Quel ramo del lago di Como"));
+        ms.add(suite.doc(3, "Vita Nova", "In quella parte del libro della mia memoria ... vita"));
+
+        results := ms.search("vita nova").any_term().hits();
+        r.same("reports information about matched terms and fields: match", all_matches(results), "vita:title+text nova:title|vita:text");
+        r.same("reports information about matched terms and fields: terms", all_terms(results), "vita,nova|vita");
+        r.same("reports information about matched terms and fields: query terms", all_query_terms(results), "vita,nova|vita");
+
+        results = ms.search("vita nova").all_terms().hits();
+        r.same("reports correct info when combining terms with AND: match", all_matches(results), "vita:title+text nova:title");
+        r.same("reports correct info when combining terms with AND: terms", all_terms(results), "vita,nova");
+
+        results = ms.search("vi nuova").any_term().fuzzy(0.2).prefix().hits();
+        r.same("reports correct info for fuzzy and prefix queries: match", all_matches(results), "vita:title+text nova:title|vita:text");
+        r.same("reports correct info for fuzzy and prefix queries: terms", all_terms(results), "vita,nova|vita");
+        r.same("reports correct info for fuzzy and prefix queries: query terms", all_query_terms(results), "vi,nuova|vi");
+
+        results = ms.search("vi nuova m de").any_term().fuzzy(0.2).prefix().hits();
+        r.same("reports correct info for many fuzzy and prefix queries: match",
+            all_matches(results), "vita:title+text nova:title memoria:text mia:text della:text del:text|vita:text mezzo:text del:text|del:text");
+        r.same("reports correct info for many fuzzy and prefix queries: terms", all_terms(results), "vita,nova,memoria,mia,della,del|vita,mezzo,del|del");
+        r.same("reports correct info for many fuzzy and prefix queries: query terms", all_query_terms(results), "vi,nuova,m,de|vi,m,de|de");
+
+        special := fulltext.index { field("text"); };
+        special.add(suite.doc(1, "constructor hasOwnProperty isPrototypeOf"));
+        r.same("does not break when special properties of object are used as a term", suite.ids(special.search("constructor").hits()), "1");
+        r.same("does not break when special properties of object are used as a term: match", suite.joined(special.search("hasownproperty").first()!!.fields_of("hasownproperty")), "text");
+        r.done();
+    }
+    test "default tokenization" {
+        r := new rows();
+        ms := fulltext.index { field("text"); };
+        ms.add(suite.doc(1, `Se la vita è sventura,
+            perché da noi si dura?
+            Intatta luna, tale
+            è lo stato mortale.
+            Ma tu mortal non sei,
+            e forse del mio dir poco ti cale`));
+        ms.add(suite.doc(2, "The estimates range from roughly 1 in 100 to 1 in 100,000. The higher figures come from the working engineers, and the very low figures from management. What are the causes and consequences of this lack of agreement? Since 1 part in 100,000 would imply that one could put a Shuttle up each day for 300 years expecting to lose only one, we could properly ask \"What is the cause of management's fantastic faith in the machinery?\""));
+        r.yes("splits on non-alphanumeric taking diacritics into account: perché", ms.search("perché").count() > 0);
+        r.same("splits on non-alphanumeric taking diacritics into account: perch", ms.search("perch").count(), 0);
+        r.yes("splits on non-alphanumeric taking diacritics into account: luna", ms.search("luna").count() > 0);
+        r.yes("splits on non-alphanumeric taking diacritics into account: 300", ms.search("300").count() > 0);
+        r.yes("splits on non-alphanumeric taking diacritics into account: machinery", ms.search("machinery").count() > 0);
+
+        alphabets := fulltext.index { field("title"); };
+        alphabets.add(json_value.new_object().put_number("id", 1).put_string("title", "София София"));
+        alphabets.add(json_value.new_object().put_number("id", 2).put_string("title", "アネモネ"));
+        alphabets.add(json_value.new_object().put_number("id", 3).put_string("title", "«τέχνη»"));
+        alphabets.add(json_value.new_object().put_number("id", 4).put_string("title", "سمت  الرأس"));
+        alphabets.add(json_value.new_object().put_number("id", 5).put_string("title", "123 45"));
+        r.same("supports non-latin alphabets: cyrillic, lower cased", suite.ids(alphabets.search("софия").hits()), "1");
+        r.same("supports non-latin alphabets: katakana", suite.ids(alphabets.search("アネモネ").hits()), "2");
+        r.same("supports non-latin alphabets: greek in quotation marks", suite.ids(alphabets.search("τέχνη").hits()), "3");
+        r.same("supports non-latin alphabets: arabic", suite.ids(alphabets.search("الرأس").hits()), "4");
+        r.same("supports non-latin alphabets: digits", suite.ids(alphabets.search("123").hits()), "5");
+
+        r.same("splits on multiple contiguous spaces or punctuation characters correctly", suite.joined(fulltext.tokenize("a  b...c ? d")), "a,b,c,d");
+        r.same("a tab or a symbol does not split", suite.joined(fulltext.tokenize("a\tb c+d $5")), "a\tb,c+d,$5");
+        r.same("line ends split", suite.joined(fulltext.tokenize("one\ntwo\r\nthree")), "one,two,three");
+        r.same("an empty text has no terms", fulltext.tokenize("").size(), 0);
+        r.done();
+    }
+    test "autoSuggest" {
+        r := new rows();
+        ms := suggest_index();
+        results := ms.suggest("com");
+        r.same("returns scored suggestions", suggested(results), "como,commedia");
+        r.yes("returns scored suggestions: sorted by score", results.at(0).score() > results.at(1).score());
+        r.same("returns empty array if there is no match", ms.suggest("paguro").size(), 0);
+        r.same("returns empty array for empty search", ms.suggest("").size(), 0);
+        results = ms.suggest("vita no");
+        r.same("returns scored suggestions for multi-word queries", suggested(results), "vita nova,vita nostra");
+        r.yes("returns scored suggestions for multi-word queries: sorted by score", results.at(0).score() > results.at(1).score());
+        r.same("respects the order of the terms in the query", suggested(ms.suggest("nostra vi")), "nostra vita");
+        r.same("returns empty suggestions for terms that are not in the index", ms.suggest("sottomarino aeroplano").size(), 0);
+        results = ms.search("vita").fuzzy().prefix().suggestions();
+        r.same("does not duplicate suggested terms", results.at(0).text(), "vita");
+        r.same("does not duplicate suggested terms: the terms", suite.joined(results.at(0).terms()), "vita");
+        results = ms.search("que").filter({ it -> (bool) return it.stored("category") == "fiction"; }).suggestions();
+        r.same("applies the given custom filter: fiction", suggested(results), "quel");
+        results = ms.search("que").filter({ it -> (bool) return it.stored("category") == "poetry"; }).suggestions();
+        r.same("applies the given custom filter: poetry", suggested(results), "quella");
+
+        custom := fulltext.index { field("title"); field("text"); };
+        custom.suggest_defaults().any_term().fuzzy();
+        custom.add_all(suite.three());
+        r.same("respects the custom defaults set in the constructor", suggested(custom.suggest("nosta vi")), "nostra vita,vita");
+
+        inherited := fulltext.index { field("title"); field("text"); };
+        inherited.defaults().any_term().fuzzy();
+        inherited.add_all(suite.three());
+        r.same("applies the default search options if not overridden by the auto suggest defaults", suggested(inherited.suggest("nosta vi")), "nostra vita");
+        r.done();
+    }
+    test "stop words, stems and the builder's weights" {
+        r := new rows();
+        index := fulltext.index {
+            field("title").weight(2); field("body");
+            stored("title");
+            stop_words(fulltext.english());
+            stem { it -> (string) if(it == "foxes") { return "fox"; } if(it.ends_with("s")) { return it.substring(0, it.size() - 1); } return it; };
+        };
+        index.add(1, fulltext.document({ "title": "The foxes", "body": "A fox jumps over the dogs" }));
+        index.add(2, fulltext.document({ "title": "Dogs", "body": "the dog and the fox" }));
+        r.same("a stop word is not indexed", index.search("the").count(), 0);
+        r.same("a query of stop words finds nothing", index.search("the and").count(), 0);
+        r.same("the stem is indexed and searched", suite.ids(index.search("fox").hits()), "1,2");
+        r.same("the plural finds the same", suite.ids(index.search("foxes").hits()), "1,2");
+        r.same("the title's weight puts 2 first for dogs", suite.ids(index.search("dog").hits()), "2,1");
+        r.same("the title's weight puts 1 first for fox", suite.ids(index.search("fox").hits()), "1,2");
+        r.same("a query boost overrides the weight", suite.ids(index.search("fox").boost("title", 0).hits()), "2,1");
+        r.same("without the stop words, the plain word is a term", fulltext.index { field("t"); }.add(1, fulltext.document({ "t": "the fox" })).search("the").count(), 1);
+        r.same("stored fields are handed back", index.search("foxes").first()!!.stored("title"), "The foxes");
+        r.same("a field that is not stored is empty", index.search("foxes").first()!!.stored("body"), "");
+        r.same("the builder functions refuse to work outside a block", error_text({ -> field("x"); }), "fulltext: field(), stored() and the other builder functions only work inside fulltext.index { }");
+        r.same("an index without fields is refused", error_text({ -> fulltext.index { stored("x"); }; }), "fulltext: an index needs at least one field");
+        r.done();
+    }
+}
+
+/** the message of the exception `work` throws, or "" */
+def error_text(work: ()()) : string {
+    try {
+        work();
+    } catch(e: exception) {
+        return e.get_message();
+    }
+    return "";
+}

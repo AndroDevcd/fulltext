@@ -1,0 +1,153 @@
+mod fulltext_tests_ranking;
+
+import ( std.testing, std.io, std.data, std.math, fulltext, fulltext_tests_support )
+
+/**
+ * search_index, the ranking: the port of MiniSearch's "movie ranking set" and "song ranking set" (the order of the
+ * titles must be MiniSearch's exactly), the BM25+ formula against a value worked out by hand, and the speed of one
+ * search over ten thousand short documents (the number goes into the README).
+ */
+
+/** the movie ranking set of the suite, tests/data/movies.json */
+@embed("data/movies.json")
+class movies_data { }
+
+/** an index of the movies: title and description indexed, the title stored */
+def movies() : search_index {
+    index := fulltext.index { field("title"); field("description"); stored("title"); };
+    index.add_all(json_array(json_parser.parse(movies_data.text())));
+    return index;
+}
+
+/** the elements of a JSON array as a list */
+def json_array(value: json_value) : list<json_value> {
+    result := new list<json_value>();
+    for(i : _int64 = 0; i < value.size(); i++) { result.add(value.at(i)); }
+    return result;
+}
+
+/** the titles of the hits, joined with "|" */
+def titles(hits: list<hit>) : string {
+    parts := new list<string>();
+    foreach(h in hits) { parts.add(h.stored("title")); }
+    return io_strings.join(parts, "|");
+}
+
+/** the song ranking set of the suite */
+def songs() : search_index {
+    index := fulltext.index { field("song"); field("artist"); stored("song"); };
+    index.add("1", fulltext.document({ "song": "Killer Queen", "artist": "Queen" }));
+    index.add("2", fulltext.document({ "song": "The Witch Queen Of New Orleans", "artist": "Redbone" }));
+    index.add("3", fulltext.document({ "song": "Waterloo", "artist": "Abba" }));
+    index.add("4", fulltext.document({ "song": "Take A Chance On Me", "artist": "Abba" }));
+    index.add("5", fulltext.document({ "song": "Help", "artist": "The Beatles" }));
+    index.add("6", fulltext.document({ "song": "Yellow Submarine", "artist": "The Beatles" }));
+    index.add("7", fulltext.document({ "song": "Dancing Queen", "artist": "Abba" }));
+    index.add("8", fulltext.document({ "song": "Bohemian Rhapsody", "artist": "Queen" }));
+    return index;
+}
+
+/** the songs of the hits, joined with "|" */
+def song_titles(hits: list<hit>) : string {
+    parts := new list<string>();
+    foreach(h in hits) { parts.add(h.stored("song")); }
+    return io_strings.join(parts, "|");
+}
+
+/** ten thousand short documents: a title of three words and a body of about ten, from a small vocabulary */
+def ten_thousand() : search_index {
+    index := fulltext.index { field("title").weight(2); field("body"); stored("title"); };
+    words : string[] = new string[] { "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "river", "stone", "mountain", "cloud",
+        "silver", "garden", "window", "letter", "summer", "winter", "candle", "forest", "harbour", "market", "engine", "signal", "copper",
+        "violet", "meadow", "anchor", "ladder", "pepper", "saddle", "thunder", "whisper" };
+    seed : _int64 = 12345;
+    for(i : _int64 = 0; i < 10000; i++) {
+        title := new string_builder();
+        body := new string_builder();
+        for(w : _int64 = 0; w < 13; w++) {
+            seed = (seed * 1103515245 + 12345) % 2147483648;
+            word := words[(seed / 65536) % sizeof(words)];
+            if(w < 3) {
+                if(w > 0) { title.append(" "); }
+                title.append(word);
+            } else {
+                if(w > 3) { body.append(" "); }
+                body.append(word);
+            }
+        }
+        index.add(i, fulltext.document({ "title": title.build(), "body": body.build() + " number" + i }));
+    }
+    return index;
+}
+
+tests "fulltext.ranking" {
+    test "movie ranking set" {
+        r := new rows();
+        ms := movies();
+        r.same("returns best results for lamb", titles(ms.search("lamb").any_term().fuzzy(1).prefix().hits()),
+            "Lamb|Boundin'|Ringing Bell|The Lion of Judah|The Silence of the Lambs");
+        r.same("returns best results for sheep", titles(ms.search("sheep").any_term().fuzzy(1).prefix().hits()),
+            "Shaun the Sheep|Rams|Shaun the Sheep: The Farmer's Llamas|Ringing Bell|Lamb");
+        r.same("returns best results for shaun", ms.search("shaun the sheep").any_term().first()!!.stored("title"), "Shaun the Sheep");
+        r.same("returns best results for shaun: fuzzy and prefix", ms.search("shaun the sheep").any_term().fuzzy(1).prefix().first()!!.stored("title"), "Shaun the Sheep");
+        r.same("returns best results for chirin", ms.search("chirin the sheep").any_term().first()!!.stored("title"), "Ringing Bell");
+        r.same("returns best results for chirin: fuzzy and prefix", ms.search("chirin the sheep").any_term().fuzzy(1).prefix().first()!!.stored("title"), "Ringing Bell");
+        r.same("returns best results for judah", ms.search("judah the sheep").any_term().first()!!.stored("title"), "The Lion of Judah");
+        r.same("returns best results for judah: fuzzy and prefix", ms.search("judah the sheep").any_term().fuzzy(1).prefix().first()!!.stored("title"), "The Lion of Judah");
+        r.same("returns best results for bounding", ms.search("bounding sheep").any_term().fuzzy(1).first()!!.stored("title"), "Boundin'");
+        r.done();
+    }
+    test "song ranking set" {
+        r := new rows();
+        ms := songs();
+        r.same("returns best results for witch queen", song_titles(ms.search("witch queen").any_term().fuzzy(1).prefix().hits()),
+            "The Witch Queen Of New Orleans|Killer Queen|Bohemian Rhapsody|Dancing Queen");
+        r.same("returns best results for queen", ms.search("queen").any_term().fuzzy(1).prefix().first()!!.stored("song"), "Killer Queen");
+        r.done();
+    }
+    test "the BM25+ score of one term in one document, worked out by hand" {
+        // idf = ln(1 + (1 - 1 + 0.5) / (1 + 0.5)) = ln(4/3); tf part = 0.5 + 1 * 2.2 / (1 + 1.2 * (1 - 0.7 + 0.7 * 1)) = 1.5
+        index := fulltext.index { field("text"); };
+        index.add(suite.doc(1, "lonely"));
+        expect(index.search("lonely").first()!!.score()).should_be_near(log(4.0 / 3.0) * 1.5, 0.0005);
+        // two documents, the term in one: idf = ln(1 + 1.5 / 1.5) = ln 2, the field as long as the average
+        index.add(suite.doc(2, "other"));
+        expect(index.search("lonely").first()!!.score()).should_be_near(log(2.0) * 1.5, 0.0005);
+        // two query terms matched: the score is the sum times two
+        index.add(suite.doc(3, "lonely other"));
+        both := index.search("lonely other").all_terms().hits();
+        expect(both.size()).should_be(1);
+        expect(both.at(0).id()).should_be("3");
+        // avg length = (1 + 1 + 2) / 3 = 4/3, doc 3 length 2; idf each = ln(1 + (3 - 2 + 0.5) / 2.5) = ln 1.6
+        one : decimal = log(1.6) * (0.5 + 2.2 / (1 + 1.2 * (0.3 + 0.7 * 2 / (4.0 / 3.0))));
+        expect(both.at(0).score()).should_be_near(2 * (one + one), 0.0005);
+    }
+    test "a search over ten thousand short documents" {
+        started : _int64 = nano_time().value;
+        index := ten_thousand();
+        building : _int64 = nano_time().value - started;
+        expect(index.document_count()).should_be(10000);
+        note("indexing the ten thousand, milliseconds", building / 1000000);
+        started = nano_time().value;
+        hits := index.search("quick fox").hits();
+        plain : _int64 = nano_time().value - started;
+        started = nano_time().value;
+        prefixed := index.search("quick fox").prefix().fuzzy(0.2).hits();
+        wide : _int64 = nano_time().value - started;
+        started = nano_time().value;
+        rare := index.search("number7777").hits();
+        narrow : _int64 = nano_time().value - started;
+        note("documents with both quick and fox", hits.size());
+        note("the same with prefix and fuzzy", prefixed.size());
+        note("an exact search, two common words, microseconds", plain / 1000);
+        note("with prefix and fuzzy 0.2, microseconds", wide / 1000);
+        note("one rare word, microseconds", narrow / 1000);
+        expect(hits.size()).should_be_above(0);
+        expect(prefixed.size()).should_be_at_least(hits.size());
+        expect(rare.size()).should_be(1);
+        expect(rare.at(0).id()).should_be("7777");
+        foreach(h in hits) {
+            expect(h.query_terms().contains("quick") && h.query_terms().contains("fox"), "every hit matched both terms");
+        }
+    }
+}
