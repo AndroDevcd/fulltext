@@ -1,0 +1,87 @@
+mod fulltext;
+
+import ( std.io, std.text )
+
+/**
+ * How a text becomes terms, the way MiniSearch does it by default: the text is split where there is a space, a
+ * line end or punctuation (Unicode: the categories Z and P, and the characters LF and CR; a tab or a symbol such as
+ * `+` or `$` does not split), and every term is put in lower case (the full Unicode mapping: "София" is "софия").
+ *
+ *     terms.split("a  b...c ? d");               // ["a", "b", "c", "d"]
+ *     terms.lower("Perché");                     // "perché"
+ *
+ * The search_index uses these for its documents and its queries unless its builder says otherwise (`tokenizer`,
+ * `stem`, `expand`, `stop_words`).
+ *
+ * Java: Lucene's StandardTokenizer and LowerCaseFilter are the analogues; Go: `strings.FieldsFunc`.
+ */
+class terms {
+    /** the terms of `text`: the runs of characters between separators; an empty text gives no terms */
+    static def split(text: string) : list<string> {
+        result := new list<string>();
+        bytes : _int8[]? = text.data;
+        if(bytes == null) { return result; }
+        data : _int8[] = bytes!!;
+        n : _int64 = sizeof(data);
+        start : _int64 = 0;
+        pos : _int64 = 0;
+        while(pos < n) {
+            lead : _int64 = data[pos] & 255;
+            width : _int64 = 1;
+            separator : bool = false;
+            if(lead < 128) {
+                separator = is_ascii_separator(lead);
+            } else {
+                point : _int64 = lead;
+                if(lead >= 0xF0) { width = 4; point = lead & 0x07; }
+                else if(lead >= 0xE0) { width = 3; point = lead & 0x0F; }
+                else if(lead >= 0xC0) { width = 2; point = lead & 0x1F; }
+                if(pos + width > n) { width = n - pos; }
+                for(w : _int64 = 1; w < width; w++) {
+                    point = (point << 6) | (data[pos + w] & 0x3F);
+                }
+                category : _int64 = unicode.category(point);
+                separator = (category >= 12 && category <= 18) || (category >= 23 && category <= 25);
+            }
+            if(separator) {
+                if(pos > start) {
+                    result.add(text.substring(start, pos));
+                }
+                start = pos + width;
+            }
+            pos += width;
+        }
+        if(n > start) {
+            result.add(text.substring(start, n));
+        }
+        return result;
+    }
+
+    /** true for LF, CR, the space and the ASCII punctuation (! " # % & ' ( ) * , - . / : ; ? @ [ \ ] _ { }) */
+    private static def is_ascii_separator(c: _int64) : bool {
+        if(c == 32 || c == 10 || c == 13) { return true; }
+        if(c >= 33 && c <= 35) { return true; }          // ! " #
+        if(c >= 37 && c <= 42) { return true; }          // % & ' ( ) *
+        if(c == 44 || c == 45 || c == 46 || c == 47) { return true; }
+        if(c == 58 || c == 59 || c == 63 || c == 64) { return true; }
+        if(c == 91 || c == 92 || c == 93 || c == 95) { return true; }
+        if(c == 123 || c == 125) { return true; }
+        return false;
+    }
+
+    /** `term` in lower case, with the full Unicode mapping */
+    static def lower(term: string) : string {
+        return unicode_text.to_lower(term);
+    }
+
+    /** the number of characters (code points) of a UTF-8 text: MiniSearch's `term.length` for the weights */
+    static def length(term: string) : _int64 {
+        data : _int8[] = term.data!!;
+        n : _int64 = sizeof(data);
+        total : _int64 = 0;
+        for(i : _int64 = 0; i < n; i++) {
+            if((data[i] & 0xC0) != 0x80) { total++; }
+        }
+        return total;
+    }
+}

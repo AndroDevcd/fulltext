@@ -1,0 +1,446 @@
+mod fulltext;
+
+import ( std.io, std.text )
+
+/**
+ * A map with text keys that can also be searched by prefix and by edit distance: a radix tree (a prefix tree whose
+ * chains of single children are pressed into one edge), the inverted index of search_index. It is a port of
+ * MiniSearch's SearchableMap, and keeps its iteration order exactly: the entries of a node are visited from the
+ * one added last to the one added first, depth first (what MiniSearch's TreeIterator does), while a fuzzy
+ * search visits them from first to last (what its fuzzySearch does). The order matters because the search results
+ * of equal score keep the order they were found in.
+ *
+ *     tree := new radix_tree<string>();
+ *     tree.put("unicorn", "a").put("universe", "b").put("hello", "c");
+ *     tree.at("unicorn");                       // "a", or null
+ *     tree.has("hello");                        // true
+ *     tree.at_prefix("uni");                    // the entries whose key starts with "uni"
+ *     tree.fuzzy("unicorm", 1);                 // the entries within edit distance 1, with the distance
+ *     tree.remove("hello");
+ *     tree.entries();  tree.keys();  tree.size();
+ *
+ * Keys are UTF-8 texts; an edge always holds whole characters, so a fuzzy search counts edits in characters, as
+ * MiniSearch counts them in UTF-16 units (the same for every character of the Basic Multilingual Plane).
+ *
+ * Java: a `PatriciaTrie` of Apache Commons Collections; Go: `armon/go-radix`; Python: `pygtrie`.
+ */
+class radix_tree<t> {
+    private root : radix_node<t> = new radix_node<t>();
+    private known_size : _int64 = 0 - 1;
+
+    /** an empty tree */
+    radix_tree() {
+    }
+
+    /** every entry gone */
+    def clear() {
+        root = new radix_node<t>();
+        known_size = 0 - 1;
+    }
+
+    /** the value under `key`, or null when the key is not there */
+    def at(key: string) : t? {
+        node := lookup(key);
+        if(node == null) { return null; }
+        return node!!.value;
+    }
+
+    /** true when `key` is in the tree */
+    def has(key: string) : bool {
+        node := lookup(key);
+        return node != null && node!!.has_leaf();
+    }
+
+    /** store `value` under `key` (a key that is there gets the new value). Returns this tree. */
+    def put(key: string, value: t) : self {
+        known_size = 0 - 1;
+        node := create_path(key);
+        node.set_leaf(value);
+        return self;
+    }
+
+    /** the value under `key`; when there is none, `make` makes it, it is stored, and it is returned */
+    def fetch(key: string, make: ()(t)) : t {
+        known_size = 0 - 1;
+        node := create_path(key);
+        if(!node.has_leaf()) {
+            node.set_leaf(make());
+        }
+        return node.value!!;
+    }
+
+    /** store under `key` what `change` makes of the value that is there (null when there is none). Returns this tree. */
+    def update(key: string, change: (t?)(t)) : self {
+        known_size = 0 - 1;
+        node := create_path(key);
+        node.set_leaf(change(node.value));
+        return self;
+    }
+
+    /** take `key` out; nothing happens when it is not there */
+    def remove(key: string) {
+        known_size = 0 - 1;
+        path_nodes := new list<radix_node<t>>();
+        path_keys := new list<string>();
+        node := track_down(key, path_nodes, path_keys);
+        if(node == null) { return; }
+        found := node!!;
+        found.remove_leaf();
+        if(found.count == 0) {
+            cleanup(path_nodes, path_keys, path_nodes.size());
+        } else if(found.count == 1) {
+            merge(path_nodes, path_keys, path_nodes.size(), found.keys[0], found.kids[0]);
+        }
+    }
+
+    /** how many keys there are. O(n) the first time after a change, O(1) after. */
+    def size() : _int64 {
+        if(known_size < 0) {
+            known_size = count_leaves(root);
+        }
+        return known_size;
+    }
+
+    /** every key with its value, in the tree's order */
+    def entries() : list<tree_entry<t>> {
+        result := new list<tree_entry<t>>();
+        collect(root, "", result);
+        return result;
+    }
+
+    /** every key, in the tree's order */
+    def keys() : list<string> {
+        result := new list<string>();
+        foreach(entry in entries()) { result.add(entry.key); }
+        return result;
+    }
+
+    /** every value, in the tree's order */
+    def values() : list<t> {
+        result := new list<t>();
+        foreach(entry in entries()) { result.add(entry.value); }
+        return result;
+    }
+
+    /** the entries whose key starts with `prefix`, in the tree's order (the key itself among them) */
+    def at_prefix(prefix: string) : list<tree_entry<t>> {
+        result := new list<tree_entry<t>>();
+        path_nodes := new list<radix_node<t>>();
+        path_keys := new list<string>();
+        node := track_down(prefix, path_nodes, path_keys);
+        if(node != null) {
+            collect(node!!, prefix, result);
+            return result;
+        }
+        // the prefix ends inside an edge: the entries below that edge, when it starts with the rest of the prefix
+        parent := path_nodes.last();
+        rest := path_keys.last();
+        consumed := prefix.substring(0, prefix.size() - rest.size());
+        for(i : _int64 = 0; i < parent.count; i++) {
+            k := parent.keys[i];
+            if(k.size() > 0 && k.starts_with(rest)) {
+                collect(parent.kids[i], consumed + k, result);
+                return result;
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The entries whose key is within `max_distance` edits (Levenshtein: a character changed, added or taken away)
+     * of `key`, each with its distance; the keys of the dictionary are the matching keys, in the order the search
+     * found them.
+     */
+    def fuzzy(key: string, max_distance: _int64) : dictionary<string, fuzzy_match<t>> {
+        return fuzzy_search<t>.run(root, key, max_distance);
+    }
+
+    /** the tree's root (for the fuzzy search and the tests of the structure) */
+    def root_node() : radix_node<t> {
+        return root;
+    }
+
+    /* ------------------------------------------------------------------ walking */
+
+    /** the node where `key` ends, or null; an edge must match the key whole */
+    private def lookup(key: string) : radix_node<t>? {
+        bytes : _int8[] = key.data!!;
+        n : _int64 = sizeof(bytes);
+        node := root;
+        pos : _int64 = 0;
+        while(pos < n) {
+            next : radix_node<t>? = null;
+            for(i : _int64 = 0; i < node.count; i++) {
+                k := node.keys[i];
+                if(k.size() > 0 && starts_at(bytes, pos, k.data!!)) {
+                    next = node.kids[i];
+                    pos += k.size();
+                    break;
+                }
+            }
+            if(next == null) { return null; }
+            node = next!!;
+        }
+        return node;
+    }
+
+    /**
+     * MiniSearch's trackDown: the node where `key` ends, or null when the key leaves the tree; the path taken is
+     * written into `path_nodes` / `path_keys` (the node and the edge taken there), and when the key leaves the tree
+     * the last pair is the node left and the rest of the key.
+     */
+    private def track_down(key: string, path_nodes: list<radix_node<t>>, path_keys: list<string>) : radix_node<t>? {
+        bytes : _int8[] = key.data!!;
+        n : _int64 = sizeof(bytes);
+        node := root;
+        pos : _int64 = 0;
+        while(pos < n) {
+            next : radix_node<t>? = null;
+            for(i : _int64 = 0; i < node.count; i++) {
+                k := node.keys[i];
+                if(k.size() > 0 && starts_at(bytes, pos, k.data!!)) {
+                    path_nodes.add(node);
+                    path_keys.add(k);
+                    next = node.kids[i];
+                    pos += k.size();
+                    break;
+                }
+            }
+            if(next == null) {
+                path_nodes.add(node);
+                path_keys.add(key.substring(pos, n));
+                return null;
+            }
+            node = next!!;
+        }
+        return node;
+    }
+
+    /** true when `edge` is found whole in `bytes` at `pos` */
+    private static def starts_at(bytes: _int8[], pos: _int64, edge: _int8[]) : bool {
+        m : _int64 = sizeof(edge);
+        if(pos + m > sizeof(bytes)) { return false; }
+        for(i : _int64 = 0; i < m; i++) {
+            if(bytes[pos + i] != edge[i]) { return false; }
+        }
+        return true;
+    }
+
+    /**
+     * MiniSearch's createPath: the node where `key` ends, made when it is not there. An edge that shares a start
+     * with the rest of the key is split in two; the split is moved back to the start of a character, so that an
+     * edge never holds part of one.
+     */
+    private def create_path(key: string) : radix_node<t> {
+        bytes : _int8[] = key.data!!;
+        n : _int64 = sizeof(bytes);
+        node := root;
+        pos : _int64 = 0;
+        while(pos < n) {
+            descended : bool = false;
+            for(i : _int64 = 0; i < node.count; i++) {
+                k := node.keys[i];
+                if(k.size() == 0) { continue; }
+                edge : _int8[] = k.data!!;
+                if(edge[0] != bytes[pos]) { continue; }
+                len : _int64 = n - pos;
+                if(sizeof(edge) < len) { len = sizeof(edge); }
+                offset : _int64 = 1;
+                while(offset < len && bytes[pos + offset] == edge[offset]) { offset++; }
+                if(offset < sizeof(edge)) {
+                    // a split inside a character is moved back to where the character starts
+                    while(offset > 0 && (edge[offset] & 0xC0) == 0x80) { offset--; }
+                    if(offset == 0) { continue; }
+                }
+                child := node.kids[i];
+                if(offset == sizeof(edge)) {
+                    node = child;
+                } else {
+                    between := new radix_node<t>();
+                    between.add(k.substring(offset, sizeof(edge)), child);
+                    node.add(key.substring(pos, pos + offset), between);
+                    node.remove_at(i);
+                    node = between;
+                }
+                pos += offset;
+                descended = true;
+                break;
+            }
+            if(!descended) {
+                child := new radix_node<t>();
+                node.add(key.substring(pos, n), child);
+                return child;
+            }
+        }
+        return node;
+    }
+
+    /** MiniSearch's cleanup: the edge taken at path[depth - 1] goes, and so on upwards while nodes are left empty */
+    private def cleanup(path_nodes: list<radix_node<t>>, path_keys: list<string>, depth: _int64) {
+        if(depth == 0) { return; }
+        node := path_nodes.at(depth - 1);
+        node.remove_key(path_keys.at(depth - 1));
+        if(node.count == 0) {
+            cleanup(path_nodes, path_keys, depth - 1);
+        } else if(node.count == 1) {
+            k := node.keys[0];
+            if(k.size() > 0) {
+                merge(path_nodes, path_keys, depth - 1, k, node.kids[0]);
+            }
+        }
+    }
+
+    /** MiniSearch's merge: the edge taken at path[depth - 1] and the one edge `key` below it become one edge */
+    private def merge(path_nodes: list<radix_node<t>>, path_keys: list<string>, depth: _int64, key: string, child: radix_node<t>) {
+        if(depth == 0) { return; }
+        node := path_nodes.at(depth - 1);
+        node_key := path_keys.at(depth - 1);
+        node.add(node_key + key, child);
+        node.remove_key(node_key);
+    }
+
+    /** the entries below `node` in the tree's order: the last edge first, depth first */
+    private def collect(node: radix_node<t>, prefix: string, out: list<tree_entry<t>>) {
+        for(i : _int64 = node.count - 1; i >= 0; i--) {
+            k := node.keys[i];
+            if(k.size() == 0) {
+                out.add(new tree_entry<t>(prefix, node.value!!));
+            } else {
+                collect(node.kids[i], prefix + k, out);
+            }
+        }
+    }
+
+    private def count_leaves(node: radix_node<t>) : _int64 {
+        total : _int64 = 0;
+        for(i : _int64 = 0; i < node.count; i++) {
+            if(node.keys[i].size() == 0) {
+                total++;
+            } else {
+                total += count_leaves(node.kids[i]);
+            }
+        }
+        return total;
+    }
+}
+
+/** one key of a radix_tree with its value */
+class tree_entry<t> {
+    key : string;
+    value : t;
+
+    tree_entry(key: string, value: t) {
+        self->key = key;
+        self->value = value;
+    }
+}
+
+/** a key found by radix_tree.fuzzy: its value and how many edits away from the search key it is */
+class fuzzy_match<t> {
+    value : t;
+    distance : _int64 = 0;
+
+    fuzzy_match(value: t, distance: _int64) {
+        self->value = value;
+        self->distance = distance;
+    }
+}
+
+/**
+ * One node of a radix_tree: its edges (the text of each and the node below it) in the order they were added,
+ * which is the order MiniSearch's Map keeps. The leaf - the value of the key that ends here - is an edge with the
+ * empty text, so that its place among the edges is kept too (it decides the order the entries are visited in);
+ * its child slot holds the node itself and is never followed.
+ */
+class radix_node<t> {
+    keys : string[] = new string[4];
+    kids : radix_node<t>[] = new radix_node<t>[4];
+    count : _int64 = 0;
+    value : t?;
+
+    radix_node() {
+    }
+
+    /** true when a key ends at this node */
+    def has_leaf() : bool {
+        for(i : _int64 = 0; i < count; i++) {
+            if(keys[i].size() == 0) { return true; }
+        }
+        return false;
+    }
+
+    /** the value of the key that ends here (the leaf keeps its place when it is there already) */
+    def set_leaf(leaf_value: t) {
+        value = leaf_value;
+        if(!has_leaf()) {
+            add("", self);
+        }
+    }
+
+    def remove_leaf() {
+        if(has_leaf()) {
+            remove_key("");
+            value = null;
+        }
+    }
+
+    /** a new edge at the end */
+    def add(key: string, child: radix_node<t>) {
+        if(count == sizeof(keys)) {
+            bigger_keys := new string[count * 2];
+            bigger_kids := new radix_node<t>[count * 2];
+            for(i : _int64 = 0; i < count; i++) {
+                bigger_keys[i] = keys[i];
+                bigger_kids[i] = kids[i];
+            }
+            keys = bigger_keys;
+            kids = bigger_kids;
+        }
+        keys[count] = key;
+        kids[count] = child;
+        count++;
+    }
+
+    /** the edge at `index` goes; the ones after it move up */
+    def remove_at(index: _int64) {
+        for(i : _int64 = index + 1; i < count; i++) {
+            keys[i - 1] = keys[i];
+            kids[i - 1] = kids[i];
+        }
+        count--;
+    }
+
+    /** the edge with the text `key` goes, when there is one */
+    def remove_key(key: string) {
+        for(i : _int64 = 0; i < count; i++) {
+            if(keys[i] == key) {
+                remove_at(i);
+                return;
+            }
+        }
+    }
+
+    /** the index of the edge with the text `key`, or -1 */
+    def index_of(key: string) : _int64 {
+        for(i : _int64 = 0; i < count; i++) {
+            if(keys[i] == key) { return i; }
+        }
+        return 0 - 1;
+    }
+
+    /** the structure as text, for the tests: edges in order, a leaf as "*" */
+    def describe() : string {
+        out := new string_builder();
+        out.append("{");
+        for(i : _int64 = 0; i < count; i++) {
+            if(i > 0) { out.append(","); }
+            if(keys[i].size() == 0) {
+                out.append("*");
+            } else {
+                out.append(keys[i]).append(":").append(kids[i].describe());
+            }
+        }
+        out.append("}");
+        return out.build();
+    }
+}

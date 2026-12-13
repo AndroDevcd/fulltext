@@ -1,0 +1,13 @@
+mod fulltext;
+
+/**
+ * Thrown by the full text classes for what they refuse: a document without an id, an id added twice, a removal
+ * of a document that is not in the index, an index without fields, a saved index of an unknown version. It is an
+ * illegal_argument_exception, so `catch(e: illegal_argument_exception)` catches it with the others.
+ *
+ *     fulltext: duplicate id 42
+ */
+class fulltext_exception base illegal_argument_exception {
+    public fulltext_exception(message: string) -> base(message) {
+    }
+}
