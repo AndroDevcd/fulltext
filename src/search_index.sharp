@@ -1,0 +1,1067 @@
+mod fulltext;
+
+import ( std.io, std.math, std.data, std.text )
+
+/**
+ * A full text index in memory: documents with an id and fields go in, ranked hits come out. A port of MiniSearch
+ * (github.com/lucaong/minisearch): the same terms, the same inverted index (a radix_tree), the same BM25+ scoring
+ * with the same parameters, the same prefix and fuzzy matching and the same order of results.
+ *
+ * Made with the builder block of `fulltext.index`:
+ *
+ *     index := fulltext.index {
+ *         field("title").weight(2); field("body"); field("tags");   // the fields that are searched; weight: a match there counts double
+ *         stored("title", "url");                                  // fields handed back with the hits
+ *         stop_words(fulltext.english());                          // optional: words that are not indexed
+ *         stem { it -> porter.stem(it) };                          // optional: a closure that reduces a term to its stem
+ *     };
+ *     index.add(42, document);           // a json_value object, or a dictionary<string, string>; a @json class: its to_json_value()
+ *     index.add(document);               // the id is the document's "id" member (id_field("key") names another)
+ *     index.add_all(documents);
+ *
+ *     hits := index.search("quick fox").prefix().fuzzy(0.2).fields("title", "body").hits();
+ *     hits := index.search("fox").any_term().hits();                // a hit matches any term; all_terms() is the default
+ *     ideas := index.suggest("qui");                                // completions, best first
+ *
+ *     index.discard(42);                 // gone from the hits at once, cleaned out of the index by the next vacuum
+ *     index.replace(42, document);       // discard and add
+ *     index.remove(42, document);        // cleaned out at once (the document must be the one that was added)
+ *     index.vacuum();                    // clean out what was discarded (done by itself after 20 discards that are 10% of the documents)
+ *
+ *     saved := index.to_json();          // a json_value: json_writer.to_compact(saved) is the text to keep
+ *     index := fulltext.load(saved) { field("title").weight(2); field("body"); field("tags"); stored("title", "url"); };
+ *
+ * What a document's field is worth: its text is split into terms (see `terms`), put in lower case, stop words
+ * dropped, stemmed; a hit's score is the sum over its matched terms of BM25+ (k 1.2, b 0.7, d 0.5; a term that is
+ * rare in the index and frequent in a short field scores high), times the field's weight, times the document's
+ * boost, times what the match is worth (an exact match 1, a prefix match 0.375 and a fuzzy match 0.45, both less
+ * the further the matched term is from the query's), and the whole times the number of query terms matched.
+ *
+ * The defaults for every search are `defaults()` and for every suggest `suggest_defaults()`, both queries whose
+ * settings are written the same way: `index.defaults().fuzzy(0.2).prefix();`.
+ *
+ * Not thread safe. (Java: Lucene's MemoryIndex; Go: bleve; Python: Whoosh. Lucene's and MiniSearch's analogues of
+ * the words here: field, boost, prefix, fuzzy, BM25.)
+ */
+class search_index {
+    /** the index whose builder block is running (the free functions `field`, `stored` ... write into it) */
+    static open : search_index?;
+
+    /* the shape, from the builder */
+    private field_names : list<string> = new list<string>();
+    private field_ids : dictionary<string, _int64> = new dictionary<string, _int64>();
+    private field_weights : dictionary<string, decimal> = new dictionary<string, decimal>();
+    private stored_names : list<string> = new list<string>();
+    private id_name : string = "id";
+    private stop : dictionary<string, bool>? = null;
+    private stemmer : (string)(string)? = null;
+    private expander : (string)(list<string>)? = null;
+    private splitter : (string)(list<string>)? = null;
+    private lower_case : bool = true;
+    private warn_with : (string)()? = null;
+    private vacuum_by_itself : bool = true;
+    private vacuum_min_count : _int64 = 20;
+    private vacuum_min_factor : decimal = 0.1;
+    private search_defaults : query = new query();
+    private suggest_settings : query = new query();
+
+    /* the index */
+    private tree : radix_tree<term_data> = new radix_tree<term_data>();
+    private document_ids : dictionary<_int64, string> = new dictionary<_int64, string>();
+    private short_ids : dictionary<string, _int64> = new dictionary<string, _int64>();
+    private field_lengths : dictionary<_int64, lengths_row> = new dictionary<_int64, lengths_row>();
+    private average_field_length : decimal[] = new decimal[0];
+    private stored : dictionary<_int64, json_value> = new dictionary<_int64, json_value>();
+    private documents : _int64 = 0;
+    private next_id : _int64 = 0;
+    private dirt : _int64 = 0;
+
+    /** an index without fields yet: the builder (fulltext.index) adds them; it refuses to search without any */
+    search_index() {
+        suggest_settings.all_terms().prefix_last();
+    }
+
+    /* ------------------------------------------------------------------ building */
+
+    /** a field that is indexed; its weight (1) can be set on what is returned */
+    def add_field(name: string) : field_spec {
+        if(!field_ids.contains_key(name)) {
+            field_ids[name] = field_names.size();
+            field_names.add(name);
+            bigger := new decimal[field_names.size()];
+            for(i : _int64 = 0; i < sizeof(average_field_length); i++) { bigger[i] = average_field_length[i]; }
+            average_field_length = bigger;
+        }
+        return new field_spec(self, name);
+    }
+
+    /** a field that is stored and handed back with the hits (also one that is not indexed) */
+    def add_stored(name: string) : self {
+        if(!stored_names.contains(name)) { stored_names.add(name); }
+        return self;
+    }
+
+    /** the member of a document that is its id when add(document) is called ("id" by default) */
+    def set_id_field(name: string) : self {
+        id_name = name;
+        return self;
+    }
+
+    /** words that are neither indexed nor searched (compared after lower casing) */
+    def set_stop_words(words: list<string>) : self {
+        stop = new dictionary<string, bool>();
+        foreach(word in words) { stop!![word] = true; }
+        return self;
+    }
+
+    /** a closure that turns a term into what is indexed (its stem; "" drops the term); it runs after lower casing and stop words */
+    def set_stem(stem: (string)(string)) : self {
+        stemmer = stem;
+        return self;
+    }
+
+    /** a closure that turns one term into several (all are indexed); it runs last */
+    def set_expand(expand: (string)(list<string>)) : self {
+        expander = expand;
+        return self;
+    }
+
+    /** a closure that splits a text into terms, in place of `terms.split` */
+    def set_tokenizer(split: (string)(list<string>)) : self {
+        splitter = split;
+        return self;
+    }
+
+    /** terms are not put in lower case */
+    def set_keep_case() : self {
+        lower_case = false;
+        return self;
+    }
+
+    /** who is told when a document is removed that has changed since it was added (the console by default) */
+    def set_warning(handler: (string)()) : self {
+        warn_with = handler;
+        return self;
+    }
+
+    /** vacuuming by itself after a discard on (the default) or off */
+    def set_auto_vacuum(on: bool) : self {
+        vacuum_by_itself = on;
+        return self;
+    }
+
+    /** vacuuming by itself when at least `min_count` documents were discarded and they are at least the fraction `min_factor` of all (20 and 0.1) */
+    def set_auto_vacuum(min_count: _int64, min_factor: decimal) : self {
+        vacuum_by_itself = true;
+        vacuum_min_count = min_count;
+        vacuum_min_factor = min_factor;
+        return self;
+    }
+
+    /** the weight of `field`: what a match there is worth (1 unless the builder said `weight`) */
+    def set_weight(field: string, weight: decimal) : self {
+        field_weights[field] = weight;
+        return self;
+    }
+
+    /** the settings every search starts from; write them as on a search: `index.defaults().fuzzy(0.2)` */
+    def defaults() : query {
+        return search_defaults;
+    }
+
+    /** the settings every suggest starts from, over defaults(): all terms must match and the last one is a prefix */
+    def suggest_defaults() : query {
+        return suggest_settings;
+    }
+
+    /** the names of the indexed fields, in their order */
+    def fields() : list<string> {
+        return field_names;
+    }
+
+    /** the names of the stored fields */
+    def stored_fields() : list<string> {
+        return stored_names;
+    }
+
+    /** throws fulltext_exception when the builder gave no field */
+    def check_built() {
+        if(field_names.size() == 0) {
+            throw new fulltext_exception("fulltext: an index needs at least one field");
+        }
+    }
+
+    /* ------------------------------------------------------------------ documents */
+
+    /** `document` under the id of its member `id` (id_field) */
+    def add(document: json_value) : self {
+        return add(id_of(document), document);
+    }
+
+    /** `document` under `id`; it is indexed by its fields and its stored fields are kept. Throws for an id that is there. */
+    def add(id: string, document: json_value) : self {
+        if(short_ids.contains_key(id)) {
+            throw new fulltext_exception("fulltext: duplicate id " + id);
+        }
+        short : _int64 = add_document_id(id);
+        save_stored(short, document);
+        foreach(field in field_names) {
+            value := document.find(field);
+            if(value == null || value!!.is_null()) { continue; }
+            tokens := split(text_of(value!!));
+            field_id : _int64 = field_ids[field];
+            add_field_length(short, field_id, documents - 1, distinct_count(tokens));
+            foreach(token in tokens) {
+                foreach(term in process(token)) {
+                    add_term(field_id, short, term);
+                }
+            }
+        }
+        return self;
+    }
+
+    def add(id: _int64, document: json_value) : self {
+        return add(io_strings.int_to_string(id), document);
+    }
+
+    /** the document whose fields are the texts of `fields` */
+    def add(id: string, fields: dictionary<string, string>) : self {
+        return add(id, fulltext.document(fields));
+    }
+
+    def add(id: _int64, fields: dictionary<string, string>) : self {
+        return add(io_strings.int_to_string(id), fulltext.document(fields));
+    }
+
+    /** every document, each under the id of its member `id` */
+    def add_all(documents: list<json_value>) : self {
+        foreach(document in documents) { add(document); }
+        return self;
+    }
+
+    /**
+     * Take `document` out of the index at once, under `id`. It must be the document that was added, as it was:
+     * terms it does not have any more stay in the index and a warning is given for each (see `on_warning`).
+     * Throws when the id is not in the index. `discard(id)` needs only the id.
+     */
+    def remove(id: string, document: json_value) : self {
+        found := short_ids.at(id);
+        if(found == null) {
+            throw new fulltext_exception("fulltext: cannot remove document with id " + id + ": it is not in the index");
+        }
+        short : _int64 = found!!;
+        foreach(field in field_names) {
+            value := document.find(field);
+            if(value == null || value!!.is_null()) { continue; }
+            tokens := split(text_of(value!!));
+            field_id : _int64 = field_ids[field];
+            remove_field_length(short, field_id, documents, distinct_count(tokens));
+            foreach(token in tokens) {
+                foreach(term in process(token)) {
+                    remove_term(field_id, short, term);
+                }
+            }
+        }
+        stored.remove(short);
+        document_ids.remove(short);
+        short_ids.remove(id);
+        field_lengths.remove(short);
+        documents--;
+        return self;
+    }
+
+    def remove(id: _int64, document: json_value) : self {
+        return remove(io_strings.int_to_string(id), document);
+    }
+
+    /** `document` taken out at once, under the id of its member `id` */
+    def remove(document: json_value) : self {
+        return remove(id_of(document), document);
+    }
+
+    /** the same as discard(id) */
+    def remove(id: string) : self {
+        return discard(id);
+    }
+
+    def remove(id: _int64) : self {
+        return discard(io_strings.int_to_string(id));
+    }
+
+    /** every document gone; the index is as new */
+    def remove_all() : self {
+        tree = new radix_tree<term_data>();
+        documents = 0;
+        document_ids = new dictionary<_int64, string>();
+        short_ids = new dictionary<string, _int64>();
+        field_lengths = new dictionary<_int64, lengths_row>();
+        average_field_length = new decimal[field_names.size()];
+        stored = new dictionary<_int64, json_value>();
+        next_id = 0;
+        return self;
+    }
+
+    /**
+     * The document `id` is out of the hits at once; its terms stay in the index until they are met by a search or
+     * cleaned out by vacuum(). Throws when the id is not in the index. The document may be added again.
+     */
+    def discard(id: string) : self {
+        found := short_ids.at(id);
+        if(found == null) {
+            throw new fulltext_exception("fulltext: cannot discard document with id " + id + ": it is not in the index");
+        }
+        short : _int64 = found!!;
+        short_ids.remove(id);
+        document_ids.remove(short);
+        stored.remove(short);
+        row := field_lengths.at(short);
+        if(row != null) {
+            lengths : _int64[] = row!!.of_field;
+            for(field_id : _int64 = 0; field_id < sizeof(lengths); field_id++) {
+                if(lengths[field_id] >= 0) {
+                    remove_field_length(short, field_id, documents, lengths[field_id]);
+                }
+            }
+        }
+        field_lengths.remove(short);
+        documents--;
+        dirt++;
+        maybe_vacuum();
+        return self;
+    }
+
+    def discard(id: _int64) : self {
+        return discard(io_strings.int_to_string(id));
+    }
+
+    /** every id discarded, with at most one vacuum at the end */
+    def discard_all(ids: list<string>) : self {
+        was : bool = vacuum_by_itself;
+        vacuum_by_itself = false;
+        try {
+            foreach(id in ids) { discard(id); }
+        } finally {
+            vacuum_by_itself = was;
+        }
+        maybe_vacuum();
+        return self;
+    }
+
+    /** the document `id` discarded and `document` added under it */
+    def replace(id: string, document: json_value) : self {
+        discard(id);
+        return add(id, document);
+    }
+
+    def replace(id: _int64, document: json_value) : self {
+        return replace(io_strings.int_to_string(id), document);
+    }
+
+    /** `document` replaces the one with the id of its member `id` */
+    def replace(document: json_value) : self {
+        return replace(id_of(document), document);
+    }
+
+    /** every reference to a discarded document cleaned out of the index */
+    def vacuum() : self {
+        initial : _int64 = dirt;
+        foreach(entry in tree.entries()) {
+            data := entry.value;
+            foreach(field_id in data.by_field.keys()) {
+                postings := data.by_field.at(field_id);
+                if(postings == null) { continue; }
+                foreach(short in postings!!.keys()) {
+                    if(document_ids.contains_key(short)) { continue; }
+                    if(postings!!.size() <= 1) {
+                        data.by_field.remove(field_id);
+                    } else {
+                        postings!!.remove(short);
+                    }
+                }
+            }
+            if(data.by_field.size() == 0) {
+                tree.remove(entry.key);
+            }
+        }
+        dirt -= initial;
+        return self;
+    }
+
+    private def maybe_vacuum() {
+        if(!vacuum_by_itself) { return; }
+        if(dirt >= vacuum_min_count && dirt_factor() >= vacuum_min_factor) {
+            vacuum();
+        }
+    }
+
+    /** true when the document `id` is in the index and found by searches */
+    def has(id: string) : bool {
+        return short_ids.contains_key(id);
+    }
+
+    def has(id: _int64) : bool {
+        return has(io_strings.int_to_string(id));
+    }
+
+    /** the stored fields of the document `id`, or null when it is not in the index (an empty object when none are stored) */
+    def stored_fields_of(id: string) : json_value? {
+        found := short_ids.at(id);
+        if(found == null) { return null; }
+        kept := stored.at(found!!);
+        if(kept == null) { return json_value.new_object(); }
+        return kept;
+    }
+
+    def stored_fields_of(id: _int64) : json_value? {
+        return stored_fields_of(io_strings.int_to_string(id));
+    }
+
+    /** how many documents can be found */
+    def document_count() : _int64 {
+        return documents;
+    }
+
+    /** how many different terms the index holds */
+    def term_count() : _int64 {
+        return tree.size();
+    }
+
+    /** how many documents were discarded since the last vacuum */
+    def dirt_count() : _int64 {
+        return dirt;
+    }
+
+    /** the discarded documents as a fraction of all, 0 to 1 */
+    def dirt_factor() : decimal {
+        d : decimal = dirt;
+        return d / (1 + documents + dirt);
+    }
+
+    /* ------------------------------------------------------------------ searching */
+
+    /** a search of `words` in this index; its settings follow, then `hits()` */
+    def search(words: string) : search {
+        return new search(self, query.text(words));
+    }
+
+    /** a search of `q` (fulltext.text, all_of, any_of, except, everything); the settings written on the search are the defaults for it */
+    def search(q: query) : search {
+        return new search(self, q);
+    }
+
+    /** completions of `words`, best first: all terms must match, the last may be the start of a term (suggest_defaults()) */
+    def suggest(words: string) : list<suggestion> {
+        return suggest_with(new search(self, query.text(words)));
+    }
+
+    /** the hits of `s`: its query under its settings, under defaults() */
+    def run(s: search) : list<hit> {
+        return run_with(s, s.over(search_defaults));
+    }
+
+    /** the suggestions of `s`: its query under its settings, under suggest_defaults(), under defaults() */
+    def suggest_with(s: search) : list<suggestion> {
+        found := run_with(s, s.over(suggest_settings.over(search_defaults)));
+        grouped := new dictionary<string, suggestion>();
+        foreach(h in found) {
+            parts := h.terms();
+            phrase := io_strings.join(parts, " ");
+            existing := grouped.at(phrase);
+            if(existing != null) {
+                existing!!.add_score(h.score());
+            } else {
+                grouped[phrase] = new suggestion(phrase, parts, h.score());
+            }
+        }
+        result := grouped.values();
+        foreach(s2 in result) {
+            total : decimal = s2.score();
+            count : decimal = s2.count;
+            s2.set_score(total / count);
+        }
+        result.sort({ a: suggestion, b: suggestion -> (decimal) return b.score() - a.score(); });
+        return result;
+    }
+
+    private def run_with(s: search, top: query) : list<hit> {
+        check_built();
+        root := s.query_root();
+        raw := execute(root, top);
+        results := new list<hit>();
+        foreach(entry in raw) {
+            value := entry.second;
+            quality : decimal = value.terms.size();
+            if(quality == 0) { quality = 1; }
+            made := new hit(document_ids[entry.first], value.score * quality, value.match, value.terms, stored.at(entry.first));
+            if(top.keep == null || top.keep!!(made)) {
+                results.add(made);
+            }
+        }
+        if(root.kind == query.of_everything && top.document_boost == null) {
+            return results;
+        }
+        results.sort({ a: hit, b: hit -> (decimal) return b.score() - a.score(); });
+        return results;
+    }
+
+    /** MiniSearch's executeQuery: the raw results of `node` under the settings `parent` */
+    private def execute(node: query, parent: query) : dictionary<_int64, raw_result> {
+        settings := node.over(parent);
+        if(node.kind == query.of_everything) {
+            results := new dictionary<_int64, raw_result>();
+            foreach(entry in document_ids) {
+                score : decimal = 1;
+                if(settings.document_boost != null) {
+                    score = settings.document_boost!!(entry.second, "", stored.at(entry.first));
+                }
+                results[entry.first] = new raw_result(score, new list<string>(), new dictionary<string, list<string>>());
+            }
+            return results;
+        }
+        if(node.kind == query.of_group) {
+            pieces := new list<dictionary<_int64, raw_result>>();
+            foreach(part in node.parts) {
+                pieces.add(execute(part, settings));
+            }
+            return combine(pieces, settings.combination ?: query.with_and);
+        }
+        words := query_terms(node.words);
+        pieces := new list<dictionary<_int64, raw_result>>();
+        mode : _int64 = settings.prefix_mode ?: query.prefix_none;
+        amount : decimal = settings.fuzzy_amount ?: 0;
+        for(i : _int64 = 0; i < words.size(); i++) {
+            with_prefix : bool = mode == query.prefix_all || (mode == query.prefix_last_term && i == words.size() - 1);
+            pieces.add(execute_term(words.at(i), with_prefix, amount, settings));
+        }
+        return combine(pieces, settings.combination ?: query.with_and);
+    }
+
+    /** MiniSearch's executeQuerySpec: one query term, exact, by prefix and by edit distance */
+    private def execute_term(term: string, with_prefix: bool, fuzzy: decimal, settings: query) : dictionary<_int64, raw_result> {
+        fields := settings.only_fields ?: field_names;
+        boosts := new decimal[fields.size()];
+        for(i : _int64 = 0; i < fields.size(); i++) {
+            boosts[i] = settings.boost_of(fields.at(i), field_weights.at_or_default(fields.at(i), 1));
+        }
+        fuzzy_weight : decimal = settings.weight_fuzzy ?: 0.45;
+        prefix_weight : decimal = settings.weight_prefix ?: 0.375;
+        max_fuzzy : _int64 = settings.fuzzy_limit ?: 6;
+        bm := new bm25_parameters(settings.bm25_k ?: 1.2, settings.bm25_b ?: 0.7, settings.bm25_d ?: 0.5);
+
+        results := new dictionary<_int64, raw_result>();
+        term_results(term, term, 1, tree.at(term), fields, boosts, settings, bm, results);
+
+        prefix_matches : list<tree_entry<term_data>>? = null;
+        fuzzy_matches : dictionary<string, fuzzy_match<term_data>>? = null;
+        term_length : _int64 = terms.length(term);
+        if(with_prefix) {
+            prefix_matches = tree.at_prefix(term);
+        }
+        if(fuzzy > 0) {
+            max_distance : _int64 = 0;
+            if(fuzzy < 1) {
+                rounded : _int64 = round(term_length * fuzzy);
+                max_distance = rounded;
+                if(max_fuzzy < max_distance) { max_distance = max_fuzzy; }
+            } else {
+                max_distance = fuzzy;
+            }
+            if(max_distance > 0) {
+                fuzzy_matches = tree.fuzzy(term, max_distance);
+            }
+        }
+        if(prefix_matches != null) {
+            foreach(entry in prefix_matches!!) {
+                length : _int64 = terms.length(entry.key);
+                distance : _int64 = length - term_length;
+                if(distance == 0) { continue; }
+                if(fuzzy_matches != null) { fuzzy_matches!!.remove(entry.key); }
+                l : decimal = length;
+                weight : decimal = prefix_weight * l / (l + 0.3 * distance);
+                term_results(term, entry.key, weight, entry.value, fields, boosts, settings, bm, results);
+            }
+        }
+        if(fuzzy_matches != null) {
+            foreach(entry in fuzzy_matches!!) {
+                match := entry.second;
+                if(match.distance == 0) { continue; }
+                l : decimal = terms.length(entry.first);
+                weight : decimal = fuzzy_weight * l / (l + match.distance);
+                term_results(term, entry.first, weight, match.value, fields, boosts, settings, bm, results);
+            }
+        }
+        return results;
+    }
+
+    /** MiniSearch's termResults: the documents of `derived` (matched for the query term `source`) scored into `results` */
+    private def term_results(source: string, derived: string, term_weight: decimal, data: term_data?, fields: list<string>,
+                             boosts: decimal[], settings: query, bm: bm25_parameters, results: dictionary<_int64, raw_result>) {
+        if(data == null) { return; }
+        for(f : _int64 = 0; f < fields.size(); f++) {
+            field := fields.at(f);
+            field_boost : decimal = boosts[f];
+            found_field := field_ids.at(field);
+            if(found_field == null) { continue; }
+            field_id : _int64 = found_field!!;
+            postings := data!!.by_field.at(field_id);
+            if(postings == null) { continue; }
+            matching : _int64 = postings!!.size();
+            average : decimal = average_field_length[field_id];
+            foreach(doc in postings!!.keys()) {
+                if(!document_ids.contains_key(doc)) {
+                    remove_term(field_id, doc, derived);
+                    matching--;
+                    continue;
+                }
+                document_boost : decimal = 1;
+                if(settings.document_boost != null) {
+                    document_boost = settings.document_boost!!(document_ids[doc], derived, stored.at(doc));
+                }
+                if(document_boost == 0) { continue; }
+                frequency : decimal = postings!![doc];
+                length : decimal = field_lengths[doc].of_field[field_id];
+                raw : decimal = bm.score(frequency, matching, documents, length, average);
+                weighted : decimal = term_weight * field_boost * document_boost * raw;
+                existing := results.at(doc);
+                if(existing != null) {
+                    result := existing!!;
+                    result.score += weighted;
+                    if(!result.terms.contains(source)) { result.terms.add(source); }
+                    in_fields := result.match.at(derived);
+                    if(in_fields != null) {
+                        in_fields!!.add(field);
+                    } else {
+                        only := new list<string>();
+                        only.add(field);
+                        result.match[derived] = only;
+                    }
+                } else {
+                    asked := new list<string>();
+                    asked.add(source);
+                    only := new list<string>();
+                    only.add(field);
+                    match := new dictionary<string, list<string>>();
+                    match[derived] = only;
+                    results[doc] = new raw_result(weighted, asked, match);
+                }
+            }
+        }
+    }
+
+    /** MiniSearch's combineResults */
+    private def combine(pieces: list<dictionary<_int64, raw_result>>, how: _int64) : dictionary<_int64, raw_result> {
+        if(pieces.size() == 0) { return new dictionary<_int64, raw_result>(); }
+        acc := pieces.at(0);
+        for(i : _int64 = 1; i < pieces.size(); i++) {
+            b := pieces.at(i);
+            if(how == query.with_or) {
+                foreach(entry in b) {
+                    existing := acc.at(entry.first);
+                    if(existing == null) {
+                        acc[entry.first] = entry.second;
+                    } else {
+                        existing!!.score += entry.second.score;
+                        assign_match(existing!!.match, entry.second.match);
+                        add_unique(existing!!.terms, entry.second.terms);
+                    }
+                }
+            } else if(how == query.with_and) {
+                combined := new dictionary<_int64, raw_result>();
+                foreach(entry in b) {
+                    existing := acc.at(entry.first);
+                    if(existing == null) { continue; }
+                    add_unique(existing!!.terms, entry.second.terms);
+                    assign_match(existing!!.match, entry.second.match);
+                    combined[entry.first] = new raw_result(existing!!.score + entry.second.score, existing!!.terms, existing!!.match);
+                }
+                acc = combined;
+            } else if(how == query.with_and_not) {
+                foreach(entry in b) { acc.remove(entry.first); }
+            } else {
+                throw new fulltext_exception("fulltext: invalid combination operator: " + how);
+            }
+        }
+        return acc;
+    }
+
+    private static def assign_match(target: dictionary<string, list<string>>, source: dictionary<string, list<string>>) {
+        foreach(entry in source) { target[entry.first] = entry.second; }
+    }
+
+    private static def add_unique(target: list<string>, source: list<string>) {
+        foreach(term in source) {
+            if(!target.contains(term)) { target.add(term); }
+        }
+    }
+
+    /* ------------------------------------------------------------------ terms */
+
+    /** the terms of a query text, processed the way the documents' were */
+    def query_terms(words: string) : list<string> {
+        result := new list<string>();
+        foreach(token in split(words)) {
+            foreach(term in process(token)) { result.add(term); }
+        }
+        return result;
+    }
+
+    private def split(text: string) : list<string> {
+        with(splitter) as custom {
+            return custom(text);
+        }
+        return terms.split(text);
+    }
+
+    /** one token's indexed terms: lower case, stop words out, the stem, the expansion; none when the token is dropped */
+    def process(token: string) : list<string> {
+        term := token;
+        if(lower_case) { term = terms.lower(term); }
+        result := new list<string>();
+        if(stop != null && stop!!.contains_key(term)) { return result; }
+        with(stemmer) as stem {
+            term = stem(term);
+            if(term.size() == 0) { return result; }
+        }
+        with(expander) as expand {
+            foreach(made in expand(term)) {
+                if(made.size() > 0) { result.add(made); }
+            }
+            return result;
+        }
+        result.add(term);
+        return result;
+    }
+
+    private static def distinct_count(tokens: list<string>) : _int64 {
+        seen := new dictionary<string, bool>();
+        foreach(token in tokens) { seen[token] = true; }
+        return seen.size();
+    }
+
+    private def add_term(field_id: _int64, doc: _int64, term: string) {
+        data := tree.fetch(term, { -> (term_data) return new term_data(); });
+        postings := data.by_field.at(field_id);
+        if(postings == null) {
+            made := new dictionary<_int64, _int64>();
+            made[doc] = 1;
+            data.by_field[field_id] = made;
+        } else {
+            postings!![doc] = postings!!.at_or_default(doc, 0) + 1;
+        }
+    }
+
+    private def remove_term(field_id: _int64, doc: _int64, term: string) {
+        data := tree.at(term);
+        if(data == null) {
+            warn_changed(doc, field_id, term);
+            return;
+        }
+        postings := data!!.by_field.at(field_id);
+        if(postings == null || !postings!!.contains_key(doc)) {
+            warn_changed(doc, field_id, term);
+        } else if(postings!![doc] <= 1) {
+            if(postings!!.size() <= 1) {
+                data!!.by_field.remove(field_id);
+            } else {
+                postings!!.remove(doc);
+            }
+        } else {
+            postings!![doc] = postings!![doc] - 1;
+        }
+        if(data!!.by_field.size() == 0) {
+            tree.remove(term);
+        }
+    }
+
+    private def warn_changed(doc: _int64, field_id: _int64, term: string) {
+        message := "fulltext: document with id " + document_ids.at_or_default(doc, "?") + " has changed before removal: term \"" + term
+            + "\" was not present in field \"" + field_names.at(field_id) + "\". Removing a document after it has changed can corrupt the index!";
+        with(warn_with) as handler {
+            handler(message);
+            return;
+        }
+        println(message);
+    }
+
+    private def add_document_id(id: string) : _int64 {
+        short : _int64 = next_id;
+        short_ids[id] = short;
+        document_ids[short] = id;
+        documents++;
+        next_id++;
+        return short;
+    }
+
+    private def add_field_length(doc: _int64, field_id: _int64, count: _int64, length: _int64) {
+        row := field_lengths.at(doc);
+        if(row == null) {
+            row = new lengths_row(field_names.size());
+            field_lengths[doc] = row!!;
+        }
+        row!!.of_field[field_id] = length;
+        average : decimal = average_field_length[field_id];
+        total : decimal = average * count + length;
+        n : decimal = count + 1;
+        average_field_length[field_id] = total / n;
+    }
+
+    private def remove_field_length(doc: _int64, field_id: _int64, count: _int64, length: _int64) {
+        if(count == 1) {
+            average_field_length[field_id] = 0;
+            return;
+        }
+        total : decimal = average_field_length[field_id] * count - length;
+        n : decimal = count - 1;
+        average_field_length[field_id] = total / n;
+    }
+
+    private def save_stored(doc: _int64, document: json_value) {
+        if(stored_names.size() == 0) { return; }
+        kept := stored.at(doc);
+        if(kept == null) {
+            kept = json_value.new_object();
+            stored[doc] = kept!!;
+        }
+        foreach(name in stored_names) {
+            value := document.find(name);
+            if(value != null) { kept!!.put(name, value!!); }
+        }
+    }
+
+    /** the id of a document: its member `id_field`, as text. Throws when it has none. */
+    def id_of(document: json_value) : string {
+        value := document.find(id_name);
+        if(value == null || value!!.is_null()) {
+            throw new fulltext_exception("fulltext: document does not have id field \"" + id_name + "\"");
+        }
+        return text_of(value!!);
+    }
+
+    /** a field's value as the text that is indexed: a text as it is, a number or boolean as written, an array joined with commas */
+    static def text_of(value: json_value) : string {
+        if(value.is_string()) { return value.as_string(); }
+        if(value.is_number()) { return number_text(value.as_number()); }
+        if(value.is_bool()) {
+            if(value.as_bool()) { return "true"; }
+            return "false";
+        }
+        if(value.is_array()) {
+            parts := new list<string>();
+            for(i : _int64 = 0; i < value.size(); i++) {
+                item := value.at(i);
+                if(item.is_null()) { parts.add(""); } else { parts.add(text_of(item)); }
+            }
+            return io_strings.join(parts, ",");
+        }
+        if(value.is_null()) { return ""; }
+        return json_writer.to_compact(value);
+    }
+
+    private static def number_text(x: decimal) : string {
+        if(x == floor(x) && x < 1e15 && x > -1e15) {
+            return io_strings.int_to_string(x);
+        }
+        return io_strings.number_to_string(x);
+    }
+
+    /* ------------------------------------------------------------------ saving and loading */
+
+    /**
+     * The index as a json_value, in MiniSearch's form (serializationVersion 2): `fulltext.load` reads it back,
+     * and so does MiniSearch's loadJSON. The ids are texts.
+     */
+    def to_json() : json_value {
+        root := json_value.new_object();
+        root.put_number("documentCount", documents);
+        root.put_number("nextId", next_id);
+        ids := json_value.new_object();
+        foreach(entry in document_ids) { ids.put_string(io_strings.int_to_string(entry.first), entry.second); }
+        root.put("documentIds", ids);
+        names := json_value.new_object();
+        foreach(entry in field_ids) { names.put_number(entry.first, entry.second); }
+        root.put("fieldIds", names);
+        lengths := json_value.new_object();
+        foreach(entry in field_lengths) {
+            row := json_value.new_array();
+            values : _int64[] = entry.second.of_field;
+            for(i : _int64 = 0; i < sizeof(values); i++) {
+                if(values[i] < 0) { row.add_null(); } else { row.add_number(values[i]); }
+            }
+            lengths.put(io_strings.int_to_string(entry.first), row);
+        }
+        root.put("fieldLength", lengths);
+        averages := json_value.new_array();
+        for(i : _int64 = 0; i < sizeof(average_field_length); i++) { averages.add_number(average_field_length[i]); }
+        root.put("averageFieldLength", averages);
+        kept := json_value.new_object();
+        foreach(entry in stored) { kept.put(io_strings.int_to_string(entry.first), entry.second); }
+        root.put("storedFields", kept);
+        root.put_number("dirtCount", dirt);
+        index := json_value.new_array();
+        foreach(entry in tree.entries()) {
+            pair := json_value.new_array();
+            pair.add_string(entry.key);
+            data := json_value.new_object();
+            foreach(by_field in entry.value.by_field) {
+                postings := json_value.new_object();
+                foreach(posting in by_field.second) {
+                    postings.put_number(io_strings.int_to_string(posting.first), posting.second);
+                }
+                data.put(io_strings.int_to_string(by_field.first), postings);
+            }
+            pair.add(data);
+            index.add(pair);
+        }
+        root.put("index", index);
+        root.put_number("serializationVersion", 2);
+        return root;
+    }
+
+    /** this (new, built) index filled from what to_json() gave (or MiniSearch's JSON, versions 1 and 2). Throws for another form. */
+    def load_from(saved: json_value) : self {
+        check_built();
+        version : decimal = saved.number_or("serializationVersion", 0);
+        if(version != 1 && version != 2) {
+            throw new fulltext_exception("fulltext: cannot deserialize an index created with an incompatible version");
+        }
+        documents = saved.number_or("documentCount", 0);
+        next_id = saved.number_or("nextId", 0);
+        dirt = saved.number_or("dirtCount", 0);
+        ids := saved.member("fieldIds");
+        foreach(name in ids.keys()) {
+            id : _int64 = ids.member(name).as_number();
+            field_ids[name] = id;
+            if(!field_names.contains(name)) { field_names.add(name); }
+        }
+        averages := saved.member("averageFieldLength");
+        width : _int64 = field_names.size();
+        if(averages.size() > width) { width = averages.size(); }
+        average_field_length = new decimal[width];
+        for(i : _int64 = 0; i < averages.size(); i++) {
+            item := averages.at(i);
+            if(item.is_number()) { average_field_length[i] = item.as_number(); }
+        }
+        document_ids = new dictionary<_int64, string>();
+        short_ids = new dictionary<string, _int64>();
+        docs := saved.member("documentIds");
+        foreach(key in docs.keys()) {
+            short : _int64 = io_strings.parse_number(key);
+            id := text_of(docs.member(key));
+            document_ids[short] = id;
+            short_ids[id] = short;
+        }
+        field_lengths = new dictionary<_int64, lengths_row>();
+        lengths := saved.member("fieldLength");
+        foreach(key in lengths.keys()) {
+            row := lengths.member(key);
+            made := new lengths_row(width);
+            for(i : _int64 = 0; i < width; i++) {
+                if(i < row.size() && row.at(i).is_number()) { made.of_field[i] = row.at(i).as_number(); }
+            }
+            field_lengths[io_strings.parse_number(key)] = made;
+        }
+        stored = new dictionary<_int64, json_value>();
+        kept := saved.member("storedFields");
+        foreach(key in kept.keys()) {
+            stored[io_strings.parse_number(key)] = kept.member(key).deep_copy();
+        }
+        tree = new radix_tree<term_data>();
+        index := saved.member("index");
+        for(i : _int64 = 0; i < index.size(); i++) {
+            pair := index.at(i);
+            term := pair.at(0).as_string();
+            data := pair.at(1);
+            made := new term_data();
+            foreach(field_key in data.keys()) {
+                entry := data.member(field_key);
+                if(version == 1) { entry = entry.member("ds"); }
+                postings := new dictionary<_int64, _int64>();
+                foreach(doc_key in entry.keys()) {
+                    postings[io_strings.parse_number(doc_key)] = entry.member(doc_key).as_number();
+                }
+                made.by_field[io_strings.parse_number(field_key)] = postings;
+            }
+            tree.put(term, made);
+        }
+        return self;
+    }
+
+    /** the inverted index itself, for the tests */
+    def index_tree() : radix_tree<term_data> {
+        return tree;
+    }
+
+    /** the average length (in distinct terms) of each field, for the tests */
+    def average_lengths() : decimal[] {
+        return average_field_length;
+    }
+}
+
+/** what the index knows of one term: for each field (by its number) the documents (by their short id) and how often the term is in them */
+class term_data {
+    by_field : dictionary<_int64, dictionary<_int64, _int64>> = new dictionary<_int64, dictionary<_int64, _int64>>();
+
+    term_data() {
+    }
+}
+
+/** the length of each field of one document, in distinct terms; -1 for a field the document does not have */
+class lengths_row {
+    of_field : _int64[];
+
+    lengths_row(fields: _int64) {
+        of_field = new _int64[fields];
+        for(i : _int64 = 0; i < fields; i++) { of_field[i] = 0 - 1; }
+    }
+}
+
+/** a document while a search runs: its score so far, the query terms it matched, and for every matched term its fields */
+class raw_result {
+    score : decimal = 0;
+    terms : list<string>;
+    match : dictionary<string, list<string>>;
+
+    raw_result(score: decimal, terms: list<string>, match: dictionary<string, list<string>>) {
+        self->score = score;
+        self->terms = terms;
+        self->match = match;
+    }
+}
+
+/** the three numbers of BM25+ and its formula */
+class bm25_parameters {
+    k : decimal = 1.2;
+    b : decimal = 0.7;
+    d : decimal = 0.5;
+
+    bm25_parameters(k: decimal, b: decimal, d: decimal) {
+        self->k = k;
+        self->b = b;
+        self->d = d;
+    }
+
+    /** MiniSearch's calcBM25Score */
+    def score(frequency: decimal, matching: _int64, total: _int64, length: decimal, average: decimal) : decimal {
+        m : decimal = matching;
+        t : decimal = total;
+        idf : decimal = log(1 + (t - m + 0.5) / (m + 0.5));
+        return idf * (d + frequency * (k + 1) / (frequency + k * (1 - b + b * length / average)));
+    }
+}
+
+/** an indexed field while the index is built: `field("title").weight(2)` */
+class field_spec {
+    private owner : search_index;
+    private name : string;
+
+    field_spec(owner: search_index, name: string) {
+        self->owner = owner;
+        self->name = name;
+    }
+
+    /** what a match in this field is worth (1 by default): 2 counts double */
+    def weight(factor: decimal) : self {
+        owner.set_weight(name, factor);
+        return self;
+    }
+}

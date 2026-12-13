@@ -1,0 +1,329 @@
+mod fulltext;
+
+import ( std.io, std.data )
+
+/**
+ * A query and its settings. The simplest query is a text; `index.search(text)` makes one and returns it bound to
+ * the index (a `search`), so the settings are written right after it and `hits()` ends the chain:
+ *
+ *     index.search("quick fox").prefix().fuzzy(0.2).fields("title", "body").hits();
+ *
+ * The settings, every one optional (what is not said comes from the index's defaults(), then from the library):
+ *
+ *     .fields("title", "body")      search these fields only (all by default)
+ *     .boost("title", 2)            a match in this field counts twice (the field's weight() from the builder by default)
+ *     .boost_document { id, term, stored -> ... }
+ *                                   a factor per document (0 drops it); `stored` are its stored fields, or null
+ *     .filter { it.stored("lang") == "en" }
+ *                                   keep the hits for which it is true
+ *     .prefix()                     a term also matches the terms it starts: "mot" finds "motorcycle"
+ *     .prefix_last()                ... only the last term of the query (what suggest() does)
+ *     .fuzzy()                      a term also matches terms within an edit distance of a fifth of its length
+ *     .fuzzy(2)                     ... within 2 edits;  .fuzzy(0.3): within 30% of the term's length, rounded
+ *     .max_fuzzy(6)                 the most edits a fraction may grow to (6 by default)
+ *     .all_terms()                  a document must match every term (the default)
+ *     .any_term()                   a document matching any term is a hit, more matching terms score higher
+ *     .and_not()                    the documents of the first term that match none of the others
+ *     .weights(0.45, 0.375)         what a fuzzy and a prefix match are worth against an exact one
+ *     .bm25(1.2, 0.7, 0.5)          the BM25+ parameters k, b and d
+ *
+ * Queries combine: `fulltext.all_of(a, b)`, `fulltext.any_of(a, b)`, `fulltext.except(a, b, c)` (a, but not b
+ * nor c), `fulltext.group(a, b)` (combined the way the setting above it says), and `fulltext.everything()` matches
+ * every document. Every part is a query with settings of its own, which hold for what is below it:
+ *
+ *     index.search(fulltext.all_of(fulltext.text("zen"), fulltext.any_of(fulltext.text("motorcycle"), fulltext.text("archery")))).hits();
+ *     index.search(fulltext.except(fulltext.everything(), fulltext.text("draft"))).hits();
+ *
+ * (MiniSearch: SearchOptions and its query combination objects. Lucene: Query and BooleanQuery.)
+ */
+class query {
+    /** what the query is: a text, every document, or a group of queries */
+    static const of_text : _int64 = 0;
+    static const of_everything : _int64 = 1;
+    static const of_group : _int64 = 2;
+
+    /** the three ways terms and queries combine */
+    static const with_or : _int64 = 0;
+    static const with_and : _int64 = 1;
+    static const with_and_not : _int64 = 2;
+
+    /** prefix search: for no term, for every term, for the last term only */
+    static const prefix_none : _int64 = 0;
+    static const prefix_all : _int64 = 1;
+    static const prefix_last_term : _int64 = 2;
+
+    kind : _int64 = 0;
+    words : string = "";
+    parts : list<query> = new list<query>();
+
+    only_fields : list<string>? = null;
+    boosts : dictionary<string, decimal>? = null;
+    document_boost : (string, string, json_value?)(decimal)? = null;
+    keep : (hit)(bool)? = null;
+    prefix_mode : _int64? = null;
+    fuzzy_amount : decimal? = null;
+    fuzzy_limit : _int64? = null;
+    combination : _int64? = null;
+    weight_fuzzy : decimal? = null;
+    weight_prefix : decimal? = null;
+    bm25_k : decimal? = null;
+    bm25_b : decimal? = null;
+    bm25_d : decimal? = null;
+
+    /** a query of nothing: a group without parts, or the settings alone */
+    query() {
+        kind = of_group;
+    }
+
+    /** the query of a text */
+    static def text(words: string) : query {
+        made := new query();
+        made.kind = of_text;
+        made.words = words;
+        return made;
+    }
+
+    /** the query that matches every document (MiniSearch.wildcard) */
+    static def everything() : query {
+        made := new query();
+        made.kind = of_everything;
+        return made;
+    }
+
+    /** a group of queries, combined the way the setting above it says */
+    static def group(queries: list<query>) : query {
+        made := new query();
+        made.kind = of_group;
+        made.parts = queries;
+        return made;
+    }
+
+    /** one more query in a group */
+    def with_part(part: query) : self {
+        parts.add(part);
+        return self;
+    }
+
+    /* ------------------------------------------------------------------ the settings */
+
+    /** search this field only */
+    def fields(a: string) : self {
+        only_fields = new list<string>();
+        only_fields!!.add(a);
+        return self;
+    }
+
+    def fields(a: string, b: string) : self {
+        fields(a);
+        only_fields!!.add(b);
+        return self;
+    }
+
+    def fields(a: string, b: string, c: string) : self {
+        fields(a, b);
+        only_fields!!.add(c);
+        return self;
+    }
+
+    /** search these fields only */
+    def fields(names: list<string>) : self {
+        only_fields = names;
+        return self;
+    }
+
+    /** a match in `field` is worth `factor` times as much */
+    def boost(field: string, factor: decimal) : self {
+        if(boosts == null) { boosts = new dictionary<string, decimal>(); }
+        boosts!![field] = factor;
+        return self;
+    }
+
+    /** a factor per document: called with the id, the matched term and the stored fields (or null); 0 drops the document */
+    def boost_document(factor: (string, string, json_value?)(decimal)) : self {
+        document_boost = factor;
+        return self;
+    }
+
+    /** keep only the hits for which `test` is true */
+    def filter(test: (hit)(bool)) : self {
+        keep = test;
+        return self;
+    }
+
+    /** every term also matches the terms it is the start of */
+    def prefix() : self {
+        prefix_mode = prefix_all;
+        return self;
+    }
+
+    /** prefix search on (true) or off */
+    def prefix(on: bool) : self {
+        if(on) { prefix_mode = prefix_all; } else { prefix_mode = prefix_none; }
+        return self;
+    }
+
+    /** only the last term of the query also matches the terms it is the start of */
+    def prefix_last() : self {
+        prefix_mode = prefix_last_term;
+        return self;
+    }
+
+    /** every term also matches the terms within an edit distance of a fifth of its length (MiniSearch's `fuzzy: true`) */
+    def fuzzy() : self {
+        fuzzy_amount = 0.2;
+        return self;
+    }
+
+    /**
+     * `amount` 1 or more: the most edits a matching term may be away; below 1: that fraction of the term's length,
+     * rounded (0.2 is one edit in a term of five letters), but never more than max_fuzzy(); 0: no fuzzy search
+     */
+    def fuzzy(amount: decimal) : self {
+        if(amount < 0) { throw new illegal_argument_exception("fuzzy: not below 0"); }
+        fuzzy_amount = amount;
+        return self;
+    }
+
+    /** the most edits a fractional fuzzy() may grow to (6 by default) */
+    def max_fuzzy(edits: _int64) : self {
+        fuzzy_limit = edits;
+        return self;
+    }
+
+    /** a document is a hit when it matches any term; the more terms, the higher the score (MiniSearch's default, OR) */
+    def any_term() : self {
+        combination = with_or;
+        return self;
+    }
+
+    /** a document is a hit when it matches every term (AND, the default here) */
+    def all_terms() : self {
+        combination = with_and;
+        return self;
+    }
+
+    /** the documents matching the first term (or query) that match none of the others (AND_NOT) */
+    def and_not() : self {
+        combination = with_and_not;
+        return self;
+    }
+
+    /** what a fuzzy and a prefix match are worth against an exact match (0.45 and 0.375 by default) */
+    def weights(fuzzy_match: decimal, prefix_match: decimal) : self {
+        weight_fuzzy = fuzzy_match;
+        weight_prefix = prefix_match;
+        return self;
+    }
+
+    /** the BM25+ parameters: k the term frequency saturation (1.2), b the length normalization (0.7), d the lower bound (0.5) */
+    def bm25(k: decimal, b: decimal, d: decimal) : self {
+        bm25_k = k;
+        bm25_b = b;
+        bm25_d = d;
+        return self;
+    }
+
+    /* ------------------------------------------------------------------ resolving */
+
+    /** a copy of the settings alone (no text, no parts) */
+    def settings_copy() : query {
+        made := new query();
+        made.take_settings(self);
+        return made;
+    }
+
+    /** this query's settings, with what it does not say taken from `parent`: the settings that hold for its parts */
+    def over(parent: query) : query {
+        made := new query();
+        made.take_settings(parent);
+        made.take_settings(self);
+        return made;
+    }
+
+    /** the settings of `other` that are set, written over these */
+    def take_settings(other: query) {
+        if(other.only_fields != null) { only_fields = other.only_fields; }
+        if(other.boosts != null) {
+            if(boosts == null) { boosts = new dictionary<string, decimal>(); }
+            else { boosts = copy_boosts(boosts!!); }
+            foreach(entry in other.boosts!!) { boosts!![entry.first] = entry.second; }
+        }
+        if(other.document_boost != null) { document_boost = other.document_boost; }
+        if(other.keep != null) { keep = other.keep; }
+        if(other.prefix_mode != null) { prefix_mode = other.prefix_mode; }
+        if(other.fuzzy_amount != null) { fuzzy_amount = other.fuzzy_amount; }
+        if(other.fuzzy_limit != null) { fuzzy_limit = other.fuzzy_limit; }
+        if(other.combination != null) { combination = other.combination; }
+        if(other.weight_fuzzy != null) { weight_fuzzy = other.weight_fuzzy; }
+        if(other.weight_prefix != null) { weight_prefix = other.weight_prefix; }
+        if(other.bm25_k != null) { bm25_k = other.bm25_k; }
+        if(other.bm25_b != null) { bm25_b = other.bm25_b; }
+        if(other.bm25_d != null) { bm25_d = other.bm25_d; }
+    }
+
+    private static def copy_boosts(source: dictionary<string, decimal>) : dictionary<string, decimal> {
+        made := new dictionary<string, decimal>();
+        foreach(entry in source) { made[entry.first] = entry.second; }
+        return made;
+    }
+
+    /** the boost of `field`: the setting, or `fallback` */
+    def boost_of(field: string, fallback: decimal) : decimal {
+        if(boosts == null) { return fallback; }
+        found := boosts!!.at(field);
+        if(found == null) { return fallback; }
+        return found!!;
+    }
+}
+
+/**
+ * A query bound to an index: what `index.search(text)` gives. Its settings are the defaults for the query it
+ * carries (the parts of a group may say otherwise for themselves), and `hits()` runs it:
+ *
+ *     hits := index.search("quick fox").prefix().hits();
+ *     best := index.search("quick fox").first();
+ *     ideas := index.search("qui").suggestions();            // what suggest() does, with these settings on top
+ */
+class search base query {
+    private index : search_index;
+    private root : query;
+
+    search(index: search_index, root: query) {
+        self->index = index;
+        self->root = root;
+    }
+
+    /** the query this search runs */
+    def query_root() : query {
+        return root;
+    }
+
+    /** the hits, best first */
+    def hits() : list<hit> {
+        return index.run(self);
+    }
+
+    /** the best hit, or null when there is none */
+    def first() : hit? {
+        found := hits();
+        if(found.size() == 0) { return null; }
+        return found.at(0);
+    }
+
+    /** how many documents match */
+    def count() : _int64 {
+        return hits().size();
+    }
+
+    /** the ids of the hits, best first */
+    def ids() : list<string> {
+        result := new list<string>();
+        foreach(h in hits()) { result.add(h.id()); }
+        return result;
+    }
+
+    /** the completions of the query as suggestions, best first: the index's suggest defaults, these settings over them */
+    def suggestions() : list<suggestion> {
+        return index.suggest_with(self);
+    }
+}

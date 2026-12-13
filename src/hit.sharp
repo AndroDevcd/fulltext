@@ -1,0 +1,168 @@
+mod fulltext;
+
+import ( std.io, std.data )
+
+/**
+ * One result of a search: the document's id, its score, the terms that matched and where, and the fields the
+ * index stores.
+ *
+ *     foreach(h in index.search("quick fox").hits()) {
+ *         println(h.id() + " " + h.score() + " " + h.stored("title"));
+ *         h.terms();                // the document's terms that matched: ["quick", "foxes"] for a prefix search of "fox"
+ *         h.query_terms();          // the terms of the query they matched: ["quick", "fox"]
+ *         h.fields_of("quick");     // the fields the term was found in: ["title", "body"]
+ *     }
+ *
+ * `id()` is the text of the id (`add(42, ...)` gives "42"; `id_number()` gives it back as a number). `stored(name)`
+ * is the text of a stored field: a text as it is, a number or a boolean as JSON writes it, "" when the field was not
+ * stored or the document had none; `stored_fields()` holds them all as a json_value.
+ */
+class hit {
+    private document_id : string;
+    private score_value : decimal = 0;
+    private matched : dictionary<string, list<string>>;
+    private asked : list<string>;
+    private fields : json_value?;
+
+    hit(id: string, score: decimal, matched: dictionary<string, list<string>>, asked: list<string>, fields: json_value?) {
+        document_id = id;
+        score_value = score;
+        self->matched = matched;
+        self->asked = asked;
+        self->fields = fields;
+    }
+
+    /** the document's id */
+    def id() : string {
+        return document_id;
+    }
+
+    /** the id as a number (0 when it is no number) */
+    def id_number() : _int64 {
+        if(!io_strings.is_int(document_id)) { return 0; }
+        return io_strings.parse_number(document_id);
+    }
+
+    /** the score: higher is better; the hits of a search come sorted by it */
+    def score() : decimal {
+        return score_value;
+    }
+
+    /** the terms of the document that matched, in the order they were found (MiniSearch's `terms`) */
+    def terms() : list<string> {
+        return hit.object_key_order(matched.keys());
+    }
+
+    /** the terms of the query that matched, in the order they were found (MiniSearch's `queryTerms`) */
+    def query_terms() : list<string> {
+        return asked;
+    }
+
+    /** the fields in which the document term `term` was found; empty for a term that did not match */
+    def fields_of(term: string) : list<string> {
+        found := matched.at(term);
+        if(found == null) { return new list<string>(); }
+        return found!!;
+    }
+
+    /** every matched term with its fields, in the order they were found (MiniSearch's `match`) */
+    def matches() : dictionary<string, list<string>> {
+        return matched;
+    }
+
+    /** the stored fields of the document, or null when the index stores none */
+    def stored_fields() : json_value? {
+        return fields;
+    }
+
+    /** true when the document has the stored field `name` */
+    def has_stored(name: string) : bool {
+        return fields != null && fields!!.has(name);
+    }
+
+    /** the text of the stored field `name`, "" when there is none */
+    def stored(name: string) : string {
+        if(fields == null) { return ""; }
+        value := fields!!.find(name);
+        if(value == null) { return ""; }
+        return hit.text_of(value!!);
+    }
+
+    /** a value as a text: a text as it is, anything else as compact JSON */
+    static def text_of(value: json_value) : string {
+        if(value.is_string()) { return value.as_string(); }
+        return json_writer.to_compact(value);
+    }
+
+    /**
+     * The order JavaScript gives the keys of an object: the texts that are array indices (whole numbers written
+     * without a leading zero, below 2^32 - 1) first and in numeric order, then the others as they were added.
+     * MiniSearch's `terms` are the keys of such an object.
+     */
+    static def object_key_order(names: list<string>) : list<string> {
+        numbers := new list<string>();
+        others := new list<string>();
+        foreach(name in names) {
+            if(is_array_index(name)) { numbers.add(name); } else { others.add(name); }
+        }
+        if(numbers.size() == 0) { return others; }
+        numbers.sort({ a: string, b: string -> (decimal) return io_strings.parse_number(a) - io_strings.parse_number(b); });
+        numbers.add_all(others);
+        return numbers;
+    }
+
+    private static def is_array_index(name: string) : bool {
+        data : _int8[] = name.data!!;
+        n : _int64 = sizeof(data);
+        if(n == 0 || n > 10) { return false; }
+        if(n > 1 && data[0] == '0') { return false; }
+        for(i : _int64 = 0; i < n; i++) {
+            if(data[i] < '0' || data[i] > '9') { return false; }
+        }
+        return io_strings.parse_number(name) < 4294967295.0;
+    }
+}
+
+/**
+ * One suggestion of search_index.suggest: the completed terms as one text, as a list, and the score.
+ *
+ *     foreach(s in index.suggest("zen ar")) { println(s.text() + " " + s.score()); }    // "zen archery art" ...
+ */
+class suggestion {
+    private words : string;
+    private parts : list<string>;
+    private score_value : decimal = 0;
+    /** how many hits suggested this (the score is their average) */
+    count : _int64 = 1;
+
+    suggestion(words: string, parts: list<string>, score: decimal) {
+        self->words = words;
+        self->parts = parts;
+        score_value = score;
+    }
+
+    /** the suggested terms joined with spaces */
+    def text() : string {
+        return words;
+    }
+
+    /** the suggested terms */
+    def terms() : list<string> {
+        return parts;
+    }
+
+    /** the average score of the hits behind it */
+    def score() : decimal {
+        return score_value;
+    }
+
+    /** (while suggestions are gathered) */
+    def add_score(more: decimal) {
+        score_value += more;
+        count++;
+    }
+
+    def set_score(value: decimal) {
+        score_value = value;
+    }
+}

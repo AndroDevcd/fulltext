@@ -1,0 +1,242 @@
+mod fulltext;
+
+import ( std.io, std.data )
+
+/**
+ * Full text search in one place: an index is built in a block, documents are added, searches are chained.
+ *
+ *     index := fulltext.index {
+ *         field("title").weight(2); field("body");
+ *         stored("title", "url");
+ *     };
+ *     index.add(1, fulltext.document({ "title": "The quick fox", "body": "...", "url": "/fox" }));
+ *     hits := index.search("quick fox").prefix().fuzzy(0.2).hits();
+ *     println(hits.at(0).stored("title"));
+ *
+ * What a builder block may say (each a function that only works inside one):
+ *
+ *     field("title")               an indexed field; .weight(2) makes a match there count double
+ *     stored("title", "url")       fields handed back with the hits (one to four names, or a list)
+ *     id_field("key")              the member that is the id when add(document) is called ("id")
+ *     stop_words(fulltext.english())   words that are not indexed
+ *     stem { it -> ... }           a closure from a term to what is indexed ("" drops it)
+ *     expand { it -> ... }         a closure from a term to a list of terms
+ *     tokenizer { it -> ... }      a closure from a text to its terms, in place of the default
+ *     keep_case()                  terms are not put in lower case
+ *     auto_vacuum(false)           no vacuum by itself; auto_vacuum(20, 0.1) sets when it happens
+ *     on_warning { it -> ... }     where the warning goes when a changed document is removed
+ *
+ * Queries combine with `fulltext.text`, `all_of`, `any_of`, `except` and `everything`; see `query`. A saved index
+ * (`index.to_json()`) is read back with `fulltext.load(saved) { ...the same fields... }`.
+ *
+ * (The port of MiniSearch, github.com/lucaong/minisearch, MIT. Java: Lucene's MemoryIndex; Go: bleve; Python: Whoosh.)
+ */
+class fulltext {
+    /** a new index, built by the block: `fulltext.index { field("title"); field("body") }` */
+    static def index(block: ()()) : search_index {
+        made := new search_index();
+        build(made, block);
+        return made;
+    }
+
+    /** a new index with these fields and nothing else */
+    static def index(fields: list<string>) : search_index {
+        made := new search_index();
+        foreach(name in fields) { made.add_field(name); }
+        made.check_built();
+        return made;
+    }
+
+    /** an index read back from what to_json() gave; the block names the fields the same way as when it was built */
+    static def load(saved: json_value, block: ()()) : search_index {
+        made := new search_index();
+        build(made, block);
+        made.load_from(saved);
+        return made;
+    }
+
+    /** an index read back from the text of its JSON */
+    static def load(saved: string, block: ()()) : search_index {
+        return load(json_parser.parse(saved), block);
+    }
+
+    private static def build(made: search_index, block: ()()) {
+        before : search_index? = search_index.open;
+        search_index.open = made;
+        try {
+            block();
+        } finally {
+            search_index.open = before;
+        }
+        made.check_built();
+    }
+
+    /** the default tokenizer: `text` split on spaces, line ends and punctuation */
+    static def tokenize(text: string) : list<string> {
+        return terms.split(text);
+    }
+
+    /** a document from texts under names: `fulltext.document({ "title": "Moby Dick", "year": "1851" })` */
+    static def document(fields: dictionary<string, string>) : json_value {
+        made := json_value.new_object();
+        foreach(entry in fields) { made.put_string(entry.first, entry.second); }
+        return made;
+    }
+
+    /** the query of a text (what `index.search(text)` runs) */
+    static def text(words: string) : query {
+        return query.text(words);
+    }
+
+    /** the query that matches every document */
+    static def everything() : query {
+        return query.everything();
+    }
+
+    /** the documents that match every one of the queries */
+    static def all_of(a: query, b: query) : query {
+        return pair(a, b).all_terms();
+    }
+
+    static def all_of(a: query, b: query, c: query) : query {
+        return pair(a, b).all_terms().with_part(c);
+    }
+
+    static def all_of(queries: list<query>) : query {
+        return query.group(queries).all_terms();
+    }
+
+    /** the documents that match any of the queries */
+    static def any_of(a: query, b: query) : query {
+        return pair(a, b).any_term();
+    }
+
+    static def any_of(a: query, b: query, c: query) : query {
+        return pair(a, b).any_term().with_part(c);
+    }
+
+    static def any_of(queries: list<query>) : query {
+        return query.group(queries).any_term();
+    }
+
+    /** the documents that match `wanted` and none of the others */
+    static def except(wanted: query, unwanted: query) : query {
+        return pair(wanted, unwanted).and_not();
+    }
+
+    static def except(wanted: query, unwanted: query, unwanted_too: query) : query {
+        return pair(wanted, unwanted).and_not().with_part(unwanted_too);
+    }
+
+    static def except(queries: list<query>) : query {
+        return query.group(queries).and_not();
+    }
+
+    /** the queries as a group that is combined the way the setting above it says (MiniSearch's `queries` without `combineWith`) */
+    static def group(a: query, b: query) : query {
+        return pair(a, b);
+    }
+
+    static def group(queries: list<query>) : query {
+        return query.group(queries);
+    }
+
+    private static def pair(a: query, b: query) : query {
+        parts := new list<query>();
+        parts.add(a);
+        parts.add(b);
+        return query.group(parts);
+    }
+
+    /** the usual English stop words (the list of the Snowball project, 174 words) */
+    static def english() : list<string> {
+        words := "i me my myself we our ours ourselves you your yours yourself yourselves he him his himself she her hers herself it its itself "
+            + "they them their theirs themselves what which who whom this that these those am is are was were be been being have has had having "
+            + "do does did doing a an the and but if or because as until while of at by for with about against between into through during "
+            + "before after above below to from up down in out on off over under again further then once here there when where why how all "
+            + "any both each few more most other some such no nor not only own same so than too very s t can will just don should now d ll m o re "
+            + "ve y ain aren couldn didn doesn hadn hasn haven isn ma mightn mustn needn shan shouldn wasn weren won wouldn";
+        return io_strings.split(words, ' ');
+    }
+}
+
+/** inside a builder block: the index being built; throws outside one */
+local def building() : search_index {
+    found := search_index.open;
+    if(found == null) {
+        throw new illegal_state_exception("fulltext: field(), stored() and the other builder functions only work inside fulltext.index { }");
+    }
+    return found!!;
+}
+
+/** in a builder block: an indexed field; `field("title").weight(2)` makes a match there count double */
+def field(name: string) : field_spec {
+    return building().add_field(name);
+}
+
+/** in a builder block: a field handed back with the hits (it need not be indexed) */
+def stored(name: string) {
+    building().add_stored(name);
+}
+
+def stored(a: string, b: string) {
+    building().add_stored(a).add_stored(b);
+}
+
+def stored(a: string, b: string, c: string) {
+    building().add_stored(a).add_stored(b).add_stored(c);
+}
+
+def stored(a: string, b: string, c: string, d: string) {
+    building().add_stored(a).add_stored(b).add_stored(c).add_stored(d);
+}
+
+def stored(names: list<string>) {
+    index := building();
+    foreach(name in names) { index.add_stored(name); }
+}
+
+/** in a builder block: the member of a document that is its id when add(document) is called ("id" by default) */
+def id_field(name: string) {
+    building().set_id_field(name);
+}
+
+/** in a builder block: words that are neither indexed nor searched (`fulltext.english()` has the usual ones) */
+def stop_words(words: list<string>) {
+    building().set_stop_words(words);
+}
+
+/** in a builder block: a closure from a term to what is indexed (its stem; "" drops the term) */
+def stem(reduce: (string)(string)) {
+    building().set_stem(reduce);
+}
+
+/** in a builder block: a closure from a term to the terms that are indexed for it */
+def expand(widen: (string)(list<string>)) {
+    building().set_expand(widen);
+}
+
+/** in a builder block: a closure that splits a text into terms, in place of the default */
+def tokenizer(split: (string)(list<string>)) {
+    building().set_tokenizer(split);
+}
+
+/** in a builder block: terms keep their case */
+def keep_case() {
+    building().set_keep_case();
+}
+
+/** in a builder block: vacuuming by itself on or off (on by default) */
+def auto_vacuum(on: bool) {
+    building().set_auto_vacuum(on);
+}
+
+/** in a builder block: vacuum by itself when `min_count` documents are discarded and they are the fraction `min_factor` of all */
+def auto_vacuum(min_count: _int64, min_factor: decimal) {
+    building().set_auto_vacuum(min_count, min_factor);
+}
+
+/** in a builder block: where a warning goes (a changed document removed); the console otherwise */
+def on_warning(handler: (string)()) {
+    building().set_warning(handler);
+}
