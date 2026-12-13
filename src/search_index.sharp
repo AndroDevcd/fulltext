@@ -69,7 +69,10 @@ class search_index {
     private tree : radix_tree<term_data> = new radix_tree<term_data>();
     private document_ids : dictionary<_int64, string> = new dictionary<_int64, string>();
     private short_ids : dictionary<string, _int64> = new dictionary<string, _int64>();
-    private field_lengths : dictionary<_int64, lengths_row> = new dictionary<_int64, lengths_row>();
+    /* by short id, dense: the field lengths of each document (no_row while it has none) and whether it is in the index */
+    private rows_by_short : lengths_row[] = new lengths_row[16];
+    private alive : _int8[] = new _int8[16];
+    private static no_row : lengths_row = new lengths_row(0);
     private average_field_length : decimal[] = new decimal[0];
     private stored : dictionary<_int64, json_value> = new dictionary<_int64, json_value>();
     private documents : _int64 = 0;
@@ -265,7 +268,7 @@ class search_index {
         stored.remove(short);
         document_ids.remove(short);
         short_ids.remove(id);
-        field_lengths.remove(short);
+        forget(short);
         documents--;
         return self;
     }
@@ -294,7 +297,8 @@ class search_index {
         documents = 0;
         document_ids = new dictionary<_int64, string>();
         short_ids = new dictionary<string, _int64>();
-        field_lengths = new dictionary<_int64, lengths_row>();
+        rows_by_short = new lengths_row[16];
+        alive = new _int8[16];
         average_field_length = new decimal[field_names.size()];
         stored = new dictionary<_int64, json_value>();
         next_id = 0;
@@ -314,16 +318,13 @@ class search_index {
         short_ids.remove(id);
         document_ids.remove(short);
         stored.remove(short);
-        row := field_lengths.at(short);
-        if(row != null) {
-            lengths : _int64[] = row!!.of_field;
-            for(field_id : _int64 = 0; field_id < sizeof(lengths); field_id++) {
-                if(lengths[field_id] >= 0) {
-                    remove_field_length(short, field_id, documents, lengths[field_id]);
-                }
+        lengths : _int64[] = rows_by_short[short].of_field;
+        for(field_id : _int64 = 0; field_id < sizeof(lengths); field_id++) {
+            if(lengths[field_id] >= 0) {
+                remove_field_length(short, field_id, documents, lengths[field_id]);
             }
         }
-        field_lengths.remove(short);
+        forget(short);
         documents--;
         dirt++;
         maybe_vacuum();
@@ -371,7 +372,7 @@ class search_index {
                 postings := data.by_field.at(field_id);
                 if(postings == null) { continue; }
                 foreach(short in postings!!.keys()) {
-                    if(document_ids.contains_key(short)) { continue; }
+                    if(is_alive(short)) { continue; }
                     if(postings!!.size() <= 1) {
                         data.by_field.remove(field_id);
                     } else {
@@ -607,8 +608,9 @@ class search_index {
             if(postings == null) { continue; }
             matching : _int64 = postings!!.size();
             average : decimal = average_field_length[field_id];
-            foreach(doc in postings!!.keys()) {
-                if(!document_ids.contains_key(doc)) {
+            foreach(posting in postings!!) {
+                doc : _int64 = posting.first;
+                if(!is_alive(doc)) {
                     remove_term(field_id, doc, derived);
                     matching--;
                     continue;
@@ -618,8 +620,8 @@ class search_index {
                     document_boost = settings.document_boost!!(document_ids[doc], derived, stored.at(doc));
                 }
                 if(document_boost == 0) { continue; }
-                frequency : decimal = postings!![doc];
-                length : decimal = field_lengths[doc].of_field[field_id];
+                frequency : decimal = posting.second;
+                length : decimal = rows_by_short[doc].of_field[field_id];
                 raw : decimal = bm.score(frequency, matching, documents, length, average);
                 weighted : decimal = term_weight * field_boost * document_boost * raw;
                 existing := results.at(doc);
@@ -783,22 +785,57 @@ class search_index {
         println(message);
     }
 
+    /** true when the document with the short id `short` is in the index */
+    private def is_alive(short: _int64) : bool {
+        return short < sizeof(alive) && alive[short] == 1;
+    }
+
+    /** room in the dense arrays for the short id `short` */
+    private def make_room(short: _int64) {
+        if(short < sizeof(alive)) { return; }
+        size : _int64 = sizeof(alive) * 2;
+        if(size <= short) { size = short + 1; }
+        bigger_rows := new lengths_row[size];
+        bigger_alive := new _int8[size];
+        for(i : _int64 = 0; i < sizeof(alive); i++) {
+            bigger_rows[i] = rows_by_short[i];
+            bigger_alive[i] = alive[i];
+        }
+        for(i : _int64 = sizeof(alive); i < size; i++) { bigger_rows[i] = no_row; }
+        rows_by_short = bigger_rows;
+        alive = bigger_alive;
+    }
+
+    /** the document with the short id `short` is in the index, without field lengths yet */
+    private def remember(short: _int64) {
+        make_room(short);
+        alive[short] = 1;
+        rows_by_short[short] = no_row;
+    }
+
+    /** the document with the short id `short` is out of the index */
+    private def forget(short: _int64) {
+        alive[short] = 0;
+        rows_by_short[short] = no_row;
+    }
+
     private def add_document_id(id: string) : _int64 {
         short : _int64 = next_id;
         short_ids[id] = short;
         document_ids[short] = id;
+        remember(short);
         documents++;
         next_id++;
         return short;
     }
 
     private def add_field_length(doc: _int64, field_id: _int64, count: _int64, length: _int64) {
-        row := field_lengths.at(doc);
-        if(row == null) {
+        row := rows_by_short[doc];
+        if(sizeof(row.of_field) == 0) {
             row = new lengths_row(field_names.size());
-            field_lengths[doc] = row!!;
+            rows_by_short[doc] = row;
         }
-        row!!.of_field[field_id] = length;
+        row.of_field[field_id] = length;
         average : decimal = average_field_length[field_id];
         total : decimal = average * count + length;
         n : decimal = count + 1;
@@ -881,9 +918,10 @@ class search_index {
         foreach(entry in field_ids) { names.put_number(entry.first, entry.second); }
         root.put("fieldIds", names);
         lengths := json_value.new_object();
-        foreach(entry in field_lengths) {
+        foreach(entry in document_ids) {
+            values : _int64[] = rows_by_short[entry.first].of_field;
+            if(sizeof(values) == 0) { continue; }
             row := json_value.new_array();
-            values : _int64[] = entry.second.of_field;
             for(i : _int64 = 0; i < sizeof(values); i++) {
                 if(values[i] < 0) { row.add_null(); } else { row.add_number(values[i]); }
             }
@@ -949,8 +987,8 @@ class search_index {
             id := text_of(docs.member(key));
             document_ids[short] = id;
             short_ids[id] = short;
+            remember(short);
         }
-        field_lengths = new dictionary<_int64, lengths_row>();
         lengths := saved.member("fieldLength");
         foreach(key in lengths.keys()) {
             row := lengths.member(key);
@@ -958,7 +996,9 @@ class search_index {
             for(i : _int64 = 0; i < width; i++) {
                 if(i < row.size() && row.at(i).is_number()) { made.of_field[i] = row.at(i).as_number(); }
             }
-            field_lengths[io_strings.parse_number(key)] = made;
+            short : _int64 = io_strings.parse_number(key);
+            make_room(short);
+            rows_by_short[short] = made;
         }
         stored = new dictionary<_int64, json_value>();
         kept := saved.member("storedFields");
