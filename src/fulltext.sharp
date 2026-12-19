@@ -232,7 +232,7 @@ def auto_vacuum(on: bool) {
 }
 
 /** in a builder block: vacuum by itself when `min_count` documents are discarded and they are the fraction `min_factor` of all */
-def auto_vacuum(min_count: _int64, min_factor: decimal) {
+def auto_vacuum(min_count: long, min_factor: double) {
     building().set_auto_vacuum(min_count, min_factor);
 }
 

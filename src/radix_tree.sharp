@@ -26,7 +26,7 @@ import ( std.io, std.text )
  */
 class radix_tree<t> {
     private root : radix_node<t> = new radix_node<t>();
-    private known_size : _int64 = 0 - 1;
+    private known_size : long = 0 - 1;
 
     /** an empty tree */
     radix_tree() {
@@ -94,7 +94,7 @@ class radix_tree<t> {
     }
 
     /** how many keys there are. O(n) the first time after a change, O(1) after. */
-    def size() : _int64 {
+    def size() : long {
         if(known_size < 0) {
             known_size = count_leaves(root);
         }
@@ -136,7 +136,7 @@ class radix_tree<t> {
         parent := path_nodes.last();
         rest := path_keys.last();
         consumed := prefix.substring(0, prefix.size() - rest.size());
-        for(i : _int64 = 0; i < parent.count; i++) {
+        for(i : long = 0; i < parent.count; i++) {
             k := parent.keys[i];
             if(k.size() > 0 && k.starts_with(rest)) {
                 collect(parent.kids[i], consumed + k, result);
@@ -151,7 +151,7 @@ class radix_tree<t> {
      * of `key`, each with its distance; the keys of the dictionary are the matching keys, in the order the search
      * found them.
      */
-    def fuzzy(key: string, max_distance: _int64) : dictionary<string, fuzzy_match<t>> {
+    def fuzzy(key: string, max_distance: long) : dictionary<string, fuzzy_match<t>> {
         return fuzzy_search<t>.run(root, key, max_distance);
     }
 
@@ -164,13 +164,13 @@ class radix_tree<t> {
 
     /** the node where `key` ends, or null; an edge must match the key whole */
     private def lookup(key: string) : radix_node<t>? {
-        bytes : _int8[] = key.data!!;
-        n : _int64 = sizeof(bytes);
+        bytes : char[] = key.data!!;
+        n : long = sizeof(bytes);
         node := root;
-        pos : _int64 = 0;
+        pos : long = 0;
         while(pos < n) {
             next : radix_node<t>? = null;
-            for(i : _int64 = 0; i < node.count; i++) {
+            for(i : long = 0; i < node.count; i++) {
                 k := node.keys[i];
                 if(k.size() > 0 && starts_at(bytes, pos, k.data!!)) {
                     next = node.kids[i];
@@ -190,13 +190,13 @@ class radix_tree<t> {
      * the last pair is the node left and the rest of the key.
      */
     private def track_down(key: string, path_nodes: list<radix_node<t>>, path_keys: list<string>) : radix_node<t>? {
-        bytes : _int8[] = key.data!!;
-        n : _int64 = sizeof(bytes);
+        bytes : char[] = key.data!!;
+        n : long = sizeof(bytes);
         node := root;
-        pos : _int64 = 0;
+        pos : long = 0;
         while(pos < n) {
             next : radix_node<t>? = null;
-            for(i : _int64 = 0; i < node.count; i++) {
+            for(i : long = 0; i < node.count; i++) {
                 k := node.keys[i];
                 if(k.size() > 0 && starts_at(bytes, pos, k.data!!)) {
                     path_nodes.add(node);
@@ -217,10 +217,10 @@ class radix_tree<t> {
     }
 
     /** true when `edge` is found whole in `bytes` at `pos` */
-    private static def starts_at(bytes: _int8[], pos: _int64, edge: _int8[]) : bool {
-        m : _int64 = sizeof(edge);
+    private static def starts_at(bytes: char[], pos: long, edge: char[]) : bool {
+        m : long = sizeof(edge);
         if(pos + m > sizeof(bytes)) { return false; }
-        for(i : _int64 = 0; i < m; i++) {
+        for(i : long = 0; i < m; i++) {
             if(bytes[pos + i] != edge[i]) { return false; }
         }
         return true;
@@ -232,20 +232,20 @@ class radix_tree<t> {
      * edge never holds part of one.
      */
     private def create_path(key: string) : radix_node<t> {
-        bytes : _int8[] = key.data!!;
-        n : _int64 = sizeof(bytes);
+        bytes : char[] = key.data!!;
+        n : long = sizeof(bytes);
         node := root;
-        pos : _int64 = 0;
+        pos : long = 0;
         while(pos < n) {
             descended : bool = false;
-            for(i : _int64 = 0; i < node.count; i++) {
+            for(i : long = 0; i < node.count; i++) {
                 k := node.keys[i];
                 if(k.size() == 0) { continue; }
-                edge : _int8[] = k.data!!;
+                edge : char[] = k.data!!;
                 if(edge[0] != bytes[pos]) { continue; }
-                len : _int64 = n - pos;
+                len : long = n - pos;
                 if(sizeof(edge) < len) { len = sizeof(edge); }
-                offset : _int64 = 1;
+                offset : long = 1;
                 while(offset < len && bytes[pos + offset] == edge[offset]) { offset++; }
                 if(offset < sizeof(edge)) {
                     // a split inside a character is moved back to where the character starts
@@ -276,7 +276,7 @@ class radix_tree<t> {
     }
 
     /** MiniSearch's cleanup: the edge taken at path[depth - 1] goes, and so on upwards while nodes are left empty */
-    private def cleanup(path_nodes: list<radix_node<t>>, path_keys: list<string>, depth: _int64) {
+    private def cleanup(path_nodes: list<radix_node<t>>, path_keys: list<string>, depth: long) {
         if(depth == 0) { return; }
         node := path_nodes.at(depth - 1);
         node.remove_key(path_keys.at(depth - 1));
@@ -291,7 +291,7 @@ class radix_tree<t> {
     }
 
     /** MiniSearch's merge: the edge taken at path[depth - 1] and the one edge `key` below it become one edge */
-    private def merge(path_nodes: list<radix_node<t>>, path_keys: list<string>, depth: _int64, key: string, child: radix_node<t>) {
+    private def merge(path_nodes: list<radix_node<t>>, path_keys: list<string>, depth: long, key: string, child: radix_node<t>) {
         if(depth == 0) { return; }
         node := path_nodes.at(depth - 1);
         node_key := path_keys.at(depth - 1);
@@ -301,7 +301,7 @@ class radix_tree<t> {
 
     /** the entries below `node` in the tree's order: the last edge first, depth first */
     private def collect(node: radix_node<t>, prefix: string, out: list<tree_entry<t>>) {
-        for(i : _int64 = node.count - 1; i >= 0; i--) {
+        for(i : long = node.count - 1; i >= 0; i--) {
             k := node.keys[i];
             if(k.size() == 0) {
                 out.add(new tree_entry<t>(prefix, node.value!!));
@@ -311,9 +311,9 @@ class radix_tree<t> {
         }
     }
 
-    private def count_leaves(node: radix_node<t>) : _int64 {
-        total : _int64 = 0;
-        for(i : _int64 = 0; i < node.count; i++) {
+    private def count_leaves(node: radix_node<t>) : long {
+        total : long = 0;
+        for(i : long = 0; i < node.count; i++) {
             if(node.keys[i].size() == 0) {
                 total++;
             } else {
@@ -338,9 +338,9 @@ class tree_entry<t> {
 /** a key found by radix_tree.fuzzy: its value and how many edits away from the search key it is */
 class fuzzy_match<t> {
     value : t;
-    distance : _int64 = 0;
+    distance : long = 0;
 
-    fuzzy_match(value: t, distance: _int64) {
+    fuzzy_match(value: t, distance: long) {
         self->value = value;
         self->distance = distance;
     }
@@ -355,7 +355,7 @@ class fuzzy_match<t> {
 class radix_node<t> {
     keys : string[] = new string[4];
     kids : radix_node<t>[] = new radix_node<t>[4];
-    count : _int64 = 0;
+    count : long = 0;
     value : t?;
 
     radix_node() {
@@ -363,7 +363,7 @@ class radix_node<t> {
 
     /** true when a key ends at this node */
     def has_leaf() : bool {
-        for(i : _int64 = 0; i < count; i++) {
+        for(i : long = 0; i < count; i++) {
             if(keys[i].size() == 0) { return true; }
         }
         return false;
@@ -389,7 +389,7 @@ class radix_node<t> {
         if(count == sizeof(keys)) {
             bigger_keys := new string[count * 2];
             bigger_kids := new radix_node<t>[count * 2];
-            for(i : _int64 = 0; i < count; i++) {
+            for(i : long = 0; i < count; i++) {
                 bigger_keys[i] = keys[i];
                 bigger_kids[i] = kids[i];
             }
@@ -402,8 +402,8 @@ class radix_node<t> {
     }
 
     /** the edge at `index` goes; the ones after it move up */
-    def remove_at(index: _int64) {
-        for(i : _int64 = index + 1; i < count; i++) {
+    def remove_at(index: long) {
+        for(i : long = index + 1; i < count; i++) {
             keys[i - 1] = keys[i];
             kids[i - 1] = kids[i];
         }
@@ -412,7 +412,7 @@ class radix_node<t> {
 
     /** the edge with the text `key` goes, when there is one */
     def remove_key(key: string) {
-        for(i : _int64 = 0; i < count; i++) {
+        for(i : long = 0; i < count; i++) {
             if(keys[i] == key) {
                 remove_at(i);
                 return;
@@ -421,8 +421,8 @@ class radix_node<t> {
     }
 
     /** the index of the edge with the text `key`, or -1 */
-    def index_of(key: string) : _int64 {
-        for(i : _int64 = 0; i < count; i++) {
+    def index_of(key: string) : long {
+        for(i : long = 0; i < count; i++) {
             if(keys[i] == key) { return i; }
         }
         return 0 - 1;
@@ -432,7 +432,7 @@ class radix_node<t> {
     def describe() : string {
         out := new string_builder();
         out.append("{");
-        for(i : _int64 = 0; i < count; i++) {
+        for(i : long = 0; i < count; i++) {
             if(i > 0) { out.append(","); }
             if(keys[i].size() == 0) {
                 out.append("*");

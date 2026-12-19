@@ -118,14 +118,14 @@ tests "fulltext.searching" {
 
         without := ms.search("divina commedia nova").any_term().hits();
         seen := new list<string>();
-        boosted := ms.search("divina commedia nova").any_term().boost_document({ id, term, stored -> (decimal) seen.add(id + "/" + term + "/" + json_writer.to_compact(stored!!)); return 1.234; }).hits();
+        boosted := ms.search("divina commedia nova").any_term().boost_document({ id, term, stored -> (double) seen.add(id + "/" + term + "/" + json_writer.to_compact(stored!!)); return 1.234; }).hits();
         r.yes("boosts documents by calling boostDocument with id, term and stored fields: 1 divina", seen.contains("1/divina/{}"));
         r.yes("boosts documents by calling boostDocument with id, term and stored fields: 1 commedia", seen.contains("1/commedia/{}"));
         r.yes("boosts documents by calling boostDocument with id, term and stored fields: 3 nova", seen.contains(`3/nova/{"category":"poetry"}`));
         r.near("boosts documents by calling boostDocument: the score", boosted.at(0).score(), without.at(0).score() * 1.234);
 
         r.yes("skips document if boostDocument returns a falsy value: 3 is there without", ms.search("vita").any_term().ids().contains("3"));
-        r.yes("skips document if boostDocument returns a falsy value", !ms.search("vita").any_term().boost_document({ id, term, stored -> (decimal) if(id == "3") { return 0; } return 1; }).ids().contains("3"));
+        r.yes("skips document if boostDocument returns a falsy value", !ms.search("vita").any_term().boost_document({ id, term, stored -> (double) if(id == "3") { return 0; } return 1; }).ids().contains("3"));
 
         filtered := ms.search("del").any_term().filter({ it -> (bool) return it.stored("category") == "poetry"; }).hits();
         r.same("allows custom filtering of results on the basis of stored fields", filtered.size(), 1);
@@ -158,7 +158,7 @@ tests "fulltext.searching" {
         r.same("wildcard: everything() matches all documents", suite.ids(cool.search(fulltext.everything()).hits()), "1,2,3");
         r.same("wildcard: filters and document boosting are still applied",
             suite.ids(cool.search(fulltext.everything()).filter({ it -> (bool) return it.stored_fields()!!.bool_or("cool", false); })
-                .boost_document({ id, term, stored -> (decimal) return io_strings.parse_number(id); }).hits()), "3,1");
+                .boost_document({ id, term, stored -> (double) return io_strings.parse_number(id); }).hits()), "3,1");
         r.done();
     }
     test "search: when passing a query tree" {

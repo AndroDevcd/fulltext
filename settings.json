@@ -1,8 +1,8 @@
 {
   "kind": "package",
   "package": "github.com/androdevcd/fulltext",
-  "version": "0.1.0",
-  "sharp": "0.7.6",
+  "version": "0.2.0",
+  "sharp": "0.8.0",
   "name": "fulltext",
   "description": "An in-process full text index: fields with weights, prefix and fuzzy search, BM25 ranking, suggestions, saved as JSON",
   "tags": ["search", "fulltext", "index", "text", "bm25", "fuzzy"],

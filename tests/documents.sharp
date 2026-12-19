@@ -115,7 +115,7 @@ tests "fulltext.documents" {
         r.same("removes re-added document without a warning", warnings.size(), 0);
 
         index = cammin_index(warnings);
-        ids_before : _int64 = index.to_json().member("documentIds").size();
+        ids_before : long = index.to_json().member("documentIds").size();
         index.remove(docs.at(0));
         r.yes("cleans up the index: commedia is no term", !index.index_tree().has("commedia"));
         r.same("cleans up the index: one document id less", index.to_json().member("documentIds").size(), ids_before - 1);
@@ -154,7 +154,7 @@ tests "fulltext.documents" {
         r.same("when the document has changed: four warnings", warnings.size(), 4);
         terms : string[] = new string[] { "cammin", "something", "has", "changed" };
         fields : string[] = new string[] { "title", "text", "text", "text" };
-        for(i : _int64 = 0; i < 4 && i < warnings.size(); i++) {
+        for(i : long = 0; i < 4 && i < warnings.size(); i++) {
             r.same("when the document has changed: warning " + (i + 1), warnings.at(i),
                 "fulltext: document with id 1 has changed before removal: term \"" + terms[i] + "\" was not present in field \"" + fields[i] + "\". Removing a document after it has changed can corrupt the index!");
         }
@@ -241,13 +241,13 @@ tests "fulltext.documents" {
         r.same("triggers auto vacuum when the threshold is met: the discarded documents are out of the postings", index.index_tree().at("more")!!.by_field[0].size(), 1);
 
         index = fulltext.index { field("text"); auto_vacuum(false); };
-        for(i : _int64 = 1; i <= 25; i++) { index.add(suite.doc(i, "Document number " + i)); }
-        for(i : _int64 = 1; i <= 21; i++) { index.discard(i); }
+        for(i : long = 1; i <= 25; i++) { index.add(suite.doc(i, "Document number " + i)); }
+        for(i : long = 1; i <= 21; i++) { index.discard(i); }
         r.same("does not trigger auto vacuum if disabled", index.dirt_count(), 21);
 
         index = fulltext.index { field("text"); };
-        for(i : _int64 = 1; i <= 25; i++) { index.add(suite.doc(i, "Document number " + i)); }
-        for(i : _int64 = 1; i <= 19; i++) { index.discard(i); }
+        for(i : long = 1; i <= 25; i++) { index.add(suite.doc(i, "Document number " + i)); }
+        for(i : long = 1; i <= 19; i++) { index.discard(i); }
         r.same("triggers auto vacuum by default: 19 discards are below the threshold", index.dirt_count(), 19);
         index.discard(20);
         r.same("triggers auto vacuum by default: the twentieth vacuums", index.dirt_count(), 0);
@@ -265,13 +265,13 @@ tests "fulltext.documents" {
         r.yes("prevents the documents from appearing in search results: has", !index.has(1) && index.has(2) && !index.has(3));
 
         index = fulltext.index { field("text"); auto_vacuum(3, 0); };
-        for(i : _int64 = 1; i <= 10; i++) { index.add(suite.doc(i, "Document " + i)); }
+        for(i : long = 1; i <= 10; i++) { index.add(suite.doc(i, "Document " + i)); }
         first := new list<string>();
         first.add("1"); first.add("2");
         index.discard_all(first);
         r.same("only triggers at most a single auto vacuum at the end: none after two", index.dirt_count(), 2);
         rest := new list<string>();
-        for(i : _int64 = 3; i <= 10; i++) { rest.add(io_strings.int_to_string(i)); }
+        for(i : long = 3; i <= 10; i++) { rest.add(io_strings.int_to_string(i)); }
         index.discard_all(rest);
         r.same("only triggers at most a single auto vacuum at the end: vacuumed", index.dirt_count(), 0);
 
@@ -371,7 +371,7 @@ tests "fulltext.documents" {
 }
 
 /** the numbers as texts */
-def number_texts(numbers: list<_int64>) : list<string> {
+def number_texts(numbers: list<long>) : list<string> {
     result := new list<string>();
     foreach(n in numbers) { result.add(io_strings.int_to_string(n)); }
     return result;

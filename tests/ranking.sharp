@@ -22,7 +22,7 @@ def movies() : search_index {
 /** the elements of a JSON array as a list */
 def json_array(value: json_value) : list<json_value> {
     result := new list<json_value>();
-    for(i : _int64 = 0; i < value.size(); i++) { result.add(value.at(i)); }
+    for(i : long = 0; i < value.size(); i++) { result.add(value.at(i)); }
     return result;
 }
 
@@ -60,11 +60,11 @@ def ten_thousand() : search_index {
     words : string[] = new string[] { "quick", "brown", "fox", "jumps", "over", "lazy", "dog", "river", "stone", "mountain", "cloud",
         "silver", "garden", "window", "letter", "summer", "winter", "candle", "forest", "harbour", "market", "engine", "signal", "copper",
         "violet", "meadow", "anchor", "ladder", "pepper", "saddle", "thunder", "whisper" };
-    seed : _int64 = 12345;
-    for(i : _int64 = 0; i < 10000; i++) {
+    seed : long = 12345;
+    for(i : long = 0; i < 10000; i++) {
         title := new string_builder();
         body := new string_builder();
-        for(w : _int64 = 0; w < 13; w++) {
+        for(w : long = 0; w < 13; w++) {
             seed = (seed * 1103515245 + 12345) % 2147483648;
             word := words[(seed / 65536) % sizeof(words)];
             if(w < 3) {
@@ -119,24 +119,24 @@ tests "fulltext.ranking" {
         expect(both.size()).should_be(1);
         expect(both.at(0).id()).should_be("3");
         // avg length = (1 + 1 + 2) / 3 = 4/3, doc 3 length 2; idf each = ln(1 + (3 - 2 + 0.5) / 2.5) = ln 1.6
-        one : decimal = log(1.6) * (0.5 + 2.2 / (1 + 1.2 * (0.3 + 0.7 * 2 / (4.0 / 3.0))));
+        one : double = log(1.6) * (0.5 + 2.2 / (1 + 1.2 * (0.3 + 0.7 * 2 / (4.0 / 3.0))));
         expect(both.at(0).score()).should_be_near(2 * (one + one), 0.0005);
     }
     test "a search over ten thousand short documents" {
-        started : _int64 = nano_time().value;
+        started : long = nano_time();
         index := ten_thousand();
-        building : _int64 = nano_time().value - started;
+        building : long = nano_time() - started;
         expect(index.document_count()).should_be(10000);
         note("indexing the ten thousand, milliseconds", building / 1000000);
-        started = nano_time().value;
+        started = nano_time();
         hits := index.search("quick fox").hits();
-        plain : _int64 = nano_time().value - started;
-        started = nano_time().value;
+        plain : long = nano_time() - started;
+        started = nano_time();
         prefixed := index.search("quick fox").prefix().fuzzy(0.2).hits();
-        wide : _int64 = nano_time().value - started;
-        started = nano_time().value;
+        wide : long = nano_time() - started;
+        started = nano_time();
         rare := index.search("number7777").hits();
-        narrow : _int64 = nano_time().value - started;
+        narrow : long = nano_time() - started;
         note("documents with both quick and fox", hits.size());
         note("the same with prefix and fuzzy", prefixed.size());
         note("an exact search, two common words, microseconds", plain / 1000);

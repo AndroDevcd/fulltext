@@ -38,37 +38,37 @@ import ( std.io, std.data )
  */
 class query {
     /** what the query is: a text, every document, or a group of queries */
-    static const of_text : _int64 = 0;
-    static const of_everything : _int64 = 1;
-    static const of_group : _int64 = 2;
+    static const of_text : long = 0;
+    static const of_everything : long = 1;
+    static const of_group : long = 2;
 
     /** the three ways terms and queries combine */
-    static const with_or : _int64 = 0;
-    static const with_and : _int64 = 1;
-    static const with_and_not : _int64 = 2;
+    static const with_or : long = 0;
+    static const with_and : long = 1;
+    static const with_and_not : long = 2;
 
     /** prefix search: for no term, for every term, for the last term only */
-    static const prefix_none : _int64 = 0;
-    static const prefix_all : _int64 = 1;
-    static const prefix_last_term : _int64 = 2;
+    static const prefix_none : long = 0;
+    static const prefix_all : long = 1;
+    static const prefix_last_term : long = 2;
 
-    kind : _int64 = 0;
+    kind : long = 0;
     words : string = "";
     parts : list<query> = new list<query>();
 
     only_fields : list<string>? = null;
-    boosts : dictionary<string, decimal>? = null;
-    document_boost : (string, string, json_value?)(decimal)? = null;
+    boosts : dictionary<string, double>? = null;
+    document_boost : (string, string, json_value?)(double)? = null;
     keep : (hit)(bool)? = null;
-    prefix_mode : _int64? = null;
-    fuzzy_amount : decimal? = null;
-    fuzzy_limit : _int64? = null;
-    combination : _int64? = null;
-    weight_fuzzy : decimal? = null;
-    weight_prefix : decimal? = null;
-    bm25_k : decimal? = null;
-    bm25_b : decimal? = null;
-    bm25_d : decimal? = null;
+    prefix_mode : long? = null;
+    fuzzy_amount : double? = null;
+    fuzzy_limit : long? = null;
+    combination : long? = null;
+    weight_fuzzy : double? = null;
+    weight_prefix : double? = null;
+    bm25_k : double? = null;
+    bm25_b : double? = null;
+    bm25_d : double? = null;
 
     /** a query of nothing: a group without parts, or the settings alone */
     query() {
@@ -132,14 +132,14 @@ class query {
     }
 
     /** a match in `field` is worth `factor` times as much */
-    def boost(field: string, factor: decimal) : self {
-        if(boosts == null) { boosts = new dictionary<string, decimal>(); }
+    def boost(field: string, factor: double) : self {
+        if(boosts == null) { boosts = new dictionary<string, double>(); }
         boosts!![field] = factor;
         return self;
     }
 
     /** a factor per document: called with the id, the matched term and the stored fields (or null); 0 drops the document */
-    def boost_document(factor: (string, string, json_value?)(decimal)) : self {
+    def boost_document(factor: (string, string, json_value?)(double)) : self {
         document_boost = factor;
         return self;
     }
@@ -178,14 +178,14 @@ class query {
      * `amount` 1 or more: the most edits a matching term may be away; below 1: that fraction of the term's length,
      * rounded (0.2 is one edit in a term of five letters), but never more than max_fuzzy(); 0: no fuzzy search
      */
-    def fuzzy(amount: decimal) : self {
+    def fuzzy(amount: double) : self {
         if(amount < 0) { throw new illegal_argument_exception("fuzzy: not below 0"); }
         fuzzy_amount = amount;
         return self;
     }
 
     /** the most edits a fractional fuzzy() may grow to (6 by default) */
-    def max_fuzzy(edits: _int64) : self {
+    def max_fuzzy(edits: long) : self {
         fuzzy_limit = edits;
         return self;
     }
@@ -209,14 +209,14 @@ class query {
     }
 
     /** what a fuzzy and a prefix match are worth against an exact match (0.45 and 0.375 by default) */
-    def weights(fuzzy_match: decimal, prefix_match: decimal) : self {
+    def weights(fuzzy_match: double, prefix_match: double) : self {
         weight_fuzzy = fuzzy_match;
         weight_prefix = prefix_match;
         return self;
     }
 
     /** the BM25+ parameters: k the term frequency saturation (1.2), b the length normalization (0.7), d the lower bound (0.5) */
-    def bm25(k: decimal, b: decimal, d: decimal) : self {
+    def bm25(k: double, b: double, d: double) : self {
         bm25_k = k;
         bm25_b = b;
         bm25_d = d;
@@ -244,7 +244,7 @@ class query {
     def take_settings(other: query) {
         if(other.only_fields != null) { only_fields = other.only_fields; }
         if(other.boosts != null) {
-            if(boosts == null) { boosts = new dictionary<string, decimal>(); }
+            if(boosts == null) { boosts = new dictionary<string, double>(); }
             else { boosts = copy_boosts(boosts!!); }
             foreach(entry in other.boosts!!) { boosts!![entry.first] = entry.second; }
         }
@@ -261,14 +261,14 @@ class query {
         if(other.bm25_d != null) { bm25_d = other.bm25_d; }
     }
 
-    private static def copy_boosts(source: dictionary<string, decimal>) : dictionary<string, decimal> {
-        made := new dictionary<string, decimal>();
+    private static def copy_boosts(source: dictionary<string, double>) : dictionary<string, double> {
+        made := new dictionary<string, double>();
         foreach(entry in source) { made[entry.first] = entry.second; }
         return made;
     }
 
     /** the boost of `field`: the setting, or `fallback` */
-    def boost_of(field: string, fallback: decimal) : decimal {
+    def boost_of(field: string, fallback: double) : double {
         if(boosts == null) { return fallback; }
         found := boosts!!.at(field);
         if(found == null) { return fallback; }
@@ -311,7 +311,7 @@ class search base query {
     }
 
     /** how many documents match */
-    def count() : _int64 {
+    def count() : long {
         return hits().size();
     }
 

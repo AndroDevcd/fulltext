@@ -16,7 +16,7 @@ hone install github.com/androdevcd/fulltext
 import ( fulltext )
 ```
 
-(`std.data` is imported as usual for `json_value`.) Needs Sharp 0.7.6 or newer.
+(`std.data` is imported as usual for `json_value`.) Needs Sharp 0.8.0 or newer.
 
 ## Use
 

@@ -13,77 +13,77 @@ import ( std.io, std.text )
  * `max_distance` cells around the diagonal is computed in each row, as in the original.
  */
 class fuzzy_search<t> {
-    private query : _int64[];
-    private max_distance : _int64 = 0;
-    private columns : _int64 = 0;
-    private rows : _int64 = 0;
-    private matrix : _int64[];
+    private query : long[];
+    private max_distance : long = 0;
+    private columns : long = 0;
+    private rows : long = 0;
+    private matrix : long[];
     private results : dictionary<string, fuzzy_match<t>> = new dictionary<string, fuzzy_match<t>>();
 
-    private fuzzy_search(key: string, max_distance: _int64) {
+    private fuzzy_search(key: string, max_distance: long) {
         query = utf8.code_points(key);
         self->max_distance = max_distance;
         columns = sizeof(query) + 1;
         rows = columns + max_distance;
-        matrix = new _int64[rows * columns];
-        for(i : _int64 = 0; i < sizeof(matrix); i++) { matrix[i] = max_distance + 1; }
-        for(j : _int64 = 0; j < columns; j++) { matrix[j] = j; }
-        for(i : _int64 = 1; i < rows; i++) { matrix[i * columns] = i; }
+        matrix = new long[rows * columns];
+        for(i : long = 0; i < sizeof(matrix); i++) { matrix[i] = max_distance + 1; }
+        for(j : long = 0; j < columns; j++) { matrix[j] = j; }
+        for(i : long = 1; i < rows; i++) { matrix[i * columns] = i; }
     }
 
     /** the keys below `node` within `max_distance` edits of `key`, in the order they are found */
-    static def run(node: radix_node<t>, key: string, max_distance: _int64) : dictionary<string, fuzzy_match<t>> {
+    static def run(node: radix_node<t>, key: string, max_distance: long) : dictionary<string, fuzzy_match<t>> {
         search := new fuzzy_search<t>(key, max_distance);
         search.recurse(node, 1, "");
         return search.results;
     }
 
     /** `m` is the row the next character goes into (the rows above it are filled), `prefix` the text down to `node` */
-    private def recurse(node: radix_node<t>, m: _int64, prefix: string) {
-        n : _int64 = columns;
-        offset : _int64 = m * n;
-        for(e : _int64 = 0; e < node.count; e++) {
+    private def recurse(node: radix_node<t>, m: long, prefix: string) {
+        n : long = columns;
+        offset : long = m * n;
+        for(e : long = 0; e < node.count; e++) {
             key := node.keys[e];
             if(key.size() == 0) {
-                distance : _int64 = matrix[offset - 1];
+                distance : long = matrix[offset - 1];
                 if(distance <= max_distance) {
                     results.put(prefix, new fuzzy_match<t>(node.value!!, distance));
                 }
                 continue;
             }
-            edge : _int8[] = key.data!!;
-            edge_size : _int64 = sizeof(edge);
-            i : _int64 = m;
-            pos : _int64 = 0;
+            edge : char[] = key.data!!;
+            edge_size : long = sizeof(edge);
+            i : long = m;
+            pos : long = 0;
             pruned : bool = false;
             while(pos < edge_size) {
                 // deeper than the matrix: no key this long can be within the distance
                 if(i >= rows) { pruned = true; break; }
-                lead : _int64 = edge[pos] & 255;
-                point : _int64 = lead;
-                width : _int64 = 1;
+                lead : long = edge[pos] & 255;
+                point : long = lead;
+                width : long = 1;
                 if(lead >= 0xF0) { width = 4; point = lead & 0x07; }
                 else if(lead >= 0xE0) { width = 3; point = lead & 0x0F; }
                 else if(lead >= 0xC0) { width = 2; point = lead & 0x1F; }
-                for(w : _int64 = 1; w < width; w++) {
+                for(w : long = 1; w < width; w++) {
                     point = (point << 6) | (edge[pos + w] & 0x3F);
                 }
                 pos += width;
 
-                this_row : _int64 = n * i;
-                prev_row : _int64 = this_row - n;
-                min_distance : _int64 = matrix[this_row];
-                jmin : _int64 = i - max_distance - 1;
+                this_row : long = n * i;
+                prev_row : long = this_row - n;
+                min_distance : long = matrix[this_row];
+                jmin : long = i - max_distance - 1;
                 if(jmin < 0) { jmin = 0; }
-                jmax : _int64 = i + max_distance;
+                jmax : long = i + max_distance;
                 if(jmax > n - 1) { jmax = n - 1; }
-                for(j : _int64 = jmin; j < jmax; j++) {
-                    different : _int64 = 0;
+                for(j : long = jmin; j < jmax; j++) {
+                    different : long = 0;
                     if(point != query[j]) { different = 1; }
-                    rpl : _int64 = matrix[prev_row + j] + different;
-                    del : _int64 = matrix[prev_row + j + 1] + 1;
-                    ins : _int64 = matrix[this_row + j] + 1;
-                    dist : _int64 = rpl;
+                    rpl : long = matrix[prev_row + j] + different;
+                    del : long = matrix[prev_row + j + 1] + 1;
+                    ins : long = matrix[this_row + j] + 1;
+                    dist : long = rpl;
                     if(del < dist) { dist = del; }
                     if(ins < dist) { dist = ins; }
                     matrix[this_row + j + 1] = dist;

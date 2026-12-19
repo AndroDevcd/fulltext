@@ -19,28 +19,28 @@ class terms {
     /** the terms of `text`: the runs of characters between separators; an empty text gives no terms */
     static def split(text: string) : list<string> {
         result := new list<string>();
-        bytes : _int8[]? = text.data;
+        bytes : char[]? = text.data;
         if(bytes == null) { return result; }
-        data : _int8[] = bytes!!;
-        n : _int64 = sizeof(data);
-        start : _int64 = 0;
-        pos : _int64 = 0;
+        data : char[] = bytes!!;
+        n : long = sizeof(data);
+        start : long = 0;
+        pos : long = 0;
         while(pos < n) {
-            lead : _int64 = data[pos] & 255;
-            width : _int64 = 1;
+            lead : long = data[pos] & 255;
+            width : long = 1;
             separator : bool = false;
             if(lead < 128) {
                 separator = is_ascii_separator(lead);
             } else {
-                point : _int64 = lead;
+                point : long = lead;
                 if(lead >= 0xF0) { width = 4; point = lead & 0x07; }
                 else if(lead >= 0xE0) { width = 3; point = lead & 0x0F; }
                 else if(lead >= 0xC0) { width = 2; point = lead & 0x1F; }
                 if(pos + width > n) { width = n - pos; }
-                for(w : _int64 = 1; w < width; w++) {
+                for(w : long = 1; w < width; w++) {
                     point = (point << 6) | (data[pos + w] & 0x3F);
                 }
-                category : _int64 = unicode.category(point);
+                category : long = unicode.category(point);
                 separator = (category >= 12 && category <= 18) || (category >= 23 && category <= 25);
             }
             if(separator) {
@@ -58,7 +58,7 @@ class terms {
     }
 
     /** true for LF, CR, the space and the ASCII punctuation (! " # % & ' ( ) * , - . / : ; ? @ [ \ ] _ { }) */
-    private static def is_ascii_separator(c: _int64) : bool {
+    private static def is_ascii_separator(c: long) : bool {
         if(c == 32 || c == 10 || c == 13) { return true; }
         if(c >= 33 && c <= 35) { return true; }          // ! " #
         if(c >= 37 && c <= 42) { return true; }          // % & ' ( ) *
@@ -75,11 +75,11 @@ class terms {
     }
 
     /** the number of characters (code points) of a UTF-8 text: MiniSearch's `term.length` for the weights */
-    static def length(term: string) : _int64 {
-        data : _int8[] = term.data!!;
-        n : _int64 = sizeof(data);
-        total : _int64 = 0;
-        for(i : _int64 = 0; i < n; i++) {
+    static def length(term: string) : long {
+        data : char[] = term.data!!;
+        n : long = sizeof(data);
+        total : long = 0;
+        for(i : long = 0; i < n; i++) {
             if((data[i] & 0xC0) != 0x80) { total++; }
         }
         return total;

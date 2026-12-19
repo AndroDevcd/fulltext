@@ -21,7 +21,7 @@ def words() : list<string> {
 def filled() : radix_tree<string> {
     tree := new radix_tree<string>();
     all := words();
-    for(i : _int64 = 0; i < all.size(); i++) { tree.put(all.at(i), io_strings.int_to_string(i)); }
+    for(i : long = 0; i < all.size(); i++) { tree.put(all.at(i), io_strings.int_to_string(i)); }
     return tree;
 }
 
@@ -33,21 +33,21 @@ def starting(all: list<string>, prefix: string) : string {
 }
 
 /** the edit distance of two texts, computed the plain way (the suite's reference), in characters */
-def edit_distance(a: string, b: string) : _int64 {
+def edit_distance(a: string, b: string) : long {
     pa := utf8.code_points(a);
     pb := utf8.code_points(b);
-    n : _int64 = sizeof(pa);
-    m : _int64 = sizeof(pb);
-    row : _int64[] = new _int64[m + 1];
-    for(j : _int64 = 0; j <= m; j++) { row[j] = j; }
-    for(i : _int64 = 1; i <= n; i++) {
-        previous : _int64 = row[0];
+    n : long = sizeof(pa);
+    m : long = sizeof(pb);
+    row : long[] = new long[m + 1];
+    for(j : long = 0; j <= m; j++) { row[j] = j; }
+    for(i : long = 1; i <= n; i++) {
+        previous : long = row[0];
         row[0] = i;
-        for(j : _int64 = 1; j <= m; j++) {
-            held : _int64 = row[j];
-            cost : _int64 = 1;
+        for(j : long = 1; j <= m; j++) {
+            held : long = row[j];
+            cost : long = 1;
             if(pa[i - 1] == pb[j - 1]) { cost = 0; }
-            best : _int64 = previous + cost;
+            best : long = previous + cost;
             if(row[j] + 1 < best) { best = row[j] + 1; }
             if(row[j - 1] + 1 < best) { best = row[j - 1] + 1; }
             row[j] = best;
@@ -58,7 +58,7 @@ def edit_distance(a: string, b: string) : _int64 {
 }
 
 /** "key=distance" for every term within `max` of `key`, sorted and joined: what the fuzzy search should find */
-def expected_fuzzy(all: list<string>, key: string, max: _int64) : string {
+def expected_fuzzy(all: list<string>, key: string, max: long) : string {
     result := new list<string>();
     foreach(term in all) {
         d := edit_distance(key, term);
@@ -68,7 +68,7 @@ def expected_fuzzy(all: list<string>, key: string, max: _int64) : string {
 }
 
 /** "key=distance" for what the tree found, sorted and joined */
-def found_fuzzy(tree: radix_tree<string>, key: string, max: _int64) : string {
+def found_fuzzy(tree: radix_tree<string>, key: string, max: long) : string {
     result := new list<string>();
     foreach(entry in tree.fuzzy(key, max)) { result.add(entry.first + "=" + entry.second.distance); }
     return suite.sorted(result);
@@ -85,7 +85,7 @@ def distinct(all: list<string>) : list<string> {
 def generated() : list<string> {
     result := new list<string>();
     pieces : string[] = new string[] { "a", "ab", "abc", "b", "ba", "", "é", "éa", "aé", "日本", "日", "本日", "x y", " x", "x", "zz", "z", "abcd", "abce", "ab", "a", "ñ", "ñu", "uñ", "ü", "üb", "über", "ub", "u", "日本語", "ab", "ba", "ca", "cab", "ac", "", "q", "qu", "que", "quel", "quell", "quella", "del", "della", "dell", "de", "d", "mia", "mio", "me", "mezzo", "memoria", "m", "ma", "😀", "😀a", "a😀", "😀😀", "ŉ", "ǆ", "ǆa", "aǆ", "test", "tests", "testing", "tester", "te", "t" };
-    for(i : _int64 = 0; i < sizeof(pieces); i++) { result.add(pieces[i]); }
+    for(i : long = 0; i < sizeof(pieces); i++) { result.add(pieces[i]); }
     return result;
 }
 
@@ -105,7 +105,7 @@ tests "fulltext.tree" {
         r.yes("deletes the entry at the given key: borderline stays", tree.has("borderline"));
         r.yes("deletes the entry at the given key: bo stays", tree.has("bo"));
         tree = filled();
-        before : _int64 = tree.size();
+        before : long = tree.size();
         tree.remove("summertime");
         r.same("changes the size of the map", tree.size(), before - 1);
         empty := new radix_tree<string>();
@@ -199,8 +199,8 @@ tests "fulltext.tree" {
         terms := new list<string>();
         terms.add("summer"); terms.add("acqua"); terms.add("aqua"); terms.add("acquire"); terms.add("poisson"); terms.add("qua");
         tree := new radix_tree<string>();
-        for(i : _int64 = 0; i < terms.size(); i++) { tree.put(terms.at(i), io_strings.int_to_string(i)); }
-        for(distance : _int64 = 0; distance <= 3; distance++) {
+        for(i : long = 0; i < terms.size(); i++) { tree.put(terms.at(i), io_strings.int_to_string(i)); }
+        for(distance : long = 0; distance <= 3; distance++) {
             r.same("all entries within edit distance " + distance + " of acqua", found_fuzzy(tree, "acqua", distance), expected_fuzzy(terms, "acqua", distance));
             foreach(entry in tree.fuzzy("acqua", distance)) {
                 r.same("the value of " + entry.first + " at distance " + distance, entry.second.value, tree.at(entry.first) ?: "null");
@@ -220,21 +220,21 @@ tests "fulltext.tree" {
         all := generated();
         unique := distinct(all);
         tree := new radix_tree<string>();
-        for(i : _int64 = 0; i < all.size(); i++) {
+        for(i : long = 0; i < all.size(); i++) {
             tree.put(all.at(i), io_strings.int_to_string(i));
             r.yes("has `" + all.at(i) + "` after set", tree.has(all.at(i)));
         }
         r.same("size is the number of distinct terms", tree.size(), unique.size());
         r.same("entries are the distinct terms", suite.sorted(tree.keys()), suite.sorted(unique));
         prefixes : string[] = new string[] { "a", "ab", "é", "日", "que", "", "x", "😀", "te" };
-        for(p : _int64 = 0; p < sizeof(prefixes); p++) {
+        for(p : long = 0; p < sizeof(prefixes); p++) {
             found := new list<string>();
             foreach(entry in tree.at_prefix(prefixes[p])) { found.add(entry.key); }
             r.same("atPrefix `" + prefixes[p] + "`", suite.sorted(found), starting(unique, prefixes[p]));
         }
         keys : string[] = new string[] { "a", "éa", "quella", "日本", "😀a", "test", "" };
-        for(k : _int64 = 0; k < sizeof(keys); k++) {
-            for(max : _int64 = 1; max <= 4; max++) {
+        for(k : long = 0; k < sizeof(keys); k++) {
+            for(max : long = 1; max <= 4; max++) {
                 r.same("fuzzyGet `" + keys[k] + "` within " + max, found_fuzzy(tree, keys[k], max), expected_fuzzy(unique, keys[k], max));
             }
         }

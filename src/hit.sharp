@@ -19,12 +19,12 @@ import ( std.io, std.data )
  */
 class hit {
     private document_id : string;
-    private score_value : decimal = 0;
+    private score_value : double = 0;
     private matched : dictionary<string, list<string>>;
     private asked : list<string>;
     private fields : json_value?;
 
-    hit(id: string, score: decimal, matched: dictionary<string, list<string>>, asked: list<string>, fields: json_value?) {
+    hit(id: string, score: double, matched: dictionary<string, list<string>>, asked: list<string>, fields: json_value?) {
         document_id = id;
         score_value = score;
         self->matched = matched;
@@ -38,13 +38,13 @@ class hit {
     }
 
     /** the id as a number (0 when it is no number) */
-    def id_number() : _int64 {
+    def id_number() : long {
         if(!io_strings.is_int(document_id)) { return 0; }
         return io_strings.parse_number(document_id);
     }
 
     /** the score: higher is better; the hits of a search come sorted by it */
-    def score() : decimal {
+    def score() : double {
         return score_value;
     }
 
@@ -106,17 +106,17 @@ class hit {
             if(is_array_index(name)) { numbers.add(name); } else { others.add(name); }
         }
         if(numbers.size() == 0) { return others; }
-        numbers.sort({ a: string, b: string -> (decimal) return io_strings.parse_number(a) - io_strings.parse_number(b); });
+        numbers.sort({ a: string, b: string -> (double) return io_strings.parse_number(a) - io_strings.parse_number(b); });
         numbers.add_all(others);
         return numbers;
     }
 
     private static def is_array_index(name: string) : bool {
-        data : _int8[] = name.data!!;
-        n : _int64 = sizeof(data);
+        data : char[] = name.data!!;
+        n : long = sizeof(data);
         if(n == 0 || n > 10) { return false; }
         if(n > 1 && data[0] == '0') { return false; }
-        for(i : _int64 = 0; i < n; i++) {
+        for(i : long = 0; i < n; i++) {
             if(data[i] < '0' || data[i] > '9') { return false; }
         }
         return io_strings.parse_number(name) < 4294967295.0;
@@ -131,11 +131,11 @@ class hit {
 class suggestion {
     private words : string;
     private parts : list<string>;
-    private score_value : decimal = 0;
+    private score_value : double = 0;
     /** how many hits suggested this (the score is their average) */
-    count : _int64 = 1;
+    count : long = 1;
 
-    suggestion(words: string, parts: list<string>, score: decimal) {
+    suggestion(words: string, parts: list<string>, score: double) {
         self->words = words;
         self->parts = parts;
         score_value = score;
@@ -152,17 +152,17 @@ class suggestion {
     }
 
     /** the average score of the hits behind it */
-    def score() : decimal {
+    def score() : double {
         return score_value;
     }
 
     /** (while suggestions are gathered) */
-    def add_score(more: decimal) {
+    def add_score(more: double) {
         score_value += more;
         count++;
     }
 
-    def set_score(value: decimal) {
+    def set_score(value: double) {
         score_value = value;
     }
 }
